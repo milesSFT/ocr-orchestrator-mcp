@@ -1,0 +1,40 @@
+server:
+  host: "127.0.0.1"
+  port: 8765
+  mcp_path: "/mcp"
+  bearer_token_env: "OCR_ORCHESTRATOR_TOKEN"
+  allowed_origins:
+    - "http://127.0.0.1"
+    - "http://localhost"
+
+security:
+  allowed_import_roots:
+    - "./data/imports"
+  cloud_denied_roots:
+    - "./data/imports/confidential"
+  allow_cloud_default: false
+  allow_job_cloud_override: false
+
+storage:
+  db_path: "./data/orchestrator.db"
+  artifact_root: "./artifacts"
+  staging_root: "./staging"
+
+retry:
+  max_attempts: 3
+  base_backoff_s: 2.0
+  max_backoff_s: 30.0
+
+providers:
+  mineru_tianshu:
+    kind: "mineru_tianshu_rest"
+    enabled: true
+    base_url: "http://127.0.0.1:8000"
+    concurrency_slots: 2
+    deadline_s: 600.0
+    image_digest: "sha256:replace-with-pinned-tianshu-digest"
+  mock:
+    kind: "mock"
+    enabled: false
+    concurrency_slots: 4
+    deadline_s: 30.0
