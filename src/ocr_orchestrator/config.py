@@ -58,6 +58,13 @@ class ProviderConfig(BaseModel):
     concurrency_slots: int = Field(default=2, ge=1)
     deadline_s: float = Field(default=600.0, gt=0)
     image_digest: str | None = None
+    username: str | None = None
+    password_env: str | None = None
+    api_key_env: str | None = None
+    trust_env: bool = False
+    default_backend: str = "pipeline"
+    default_method: str = "auto"
+    poll_interval_s: float = Field(default=2.0, gt=0)
 
 
 class OrchestratorConfig(BaseModel):

@@ -8,8 +8,12 @@ dependencies = [
     "httpx>=0.27.0,<1",
     "mcp>=1.9.0,<2",
     "pydantic>=2.7.0,<3",
+    "pypdf>=5.1.0,<6",
     "pyyaml>=6.0.1,<7",
 ]
+
+[project.scripts]
+ocr-orchestrator-mcp = "ocr_orchestrator.server:main"
 
 [project.optional-dependencies]
 # Subject to Phase 3 license review (PyMuPDF is AGPL-3.0)

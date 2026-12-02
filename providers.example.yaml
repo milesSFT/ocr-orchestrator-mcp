@@ -30,6 +30,12 @@ providers:
     kind: "mineru_tianshu_rest"
     enabled: true
     base_url: "http://127.0.0.1:8000"
+    username: "admin"
+    password_env: "TIANSHU_ADMIN_PASSWORD"
+    trust_env: false
+    default_backend: "pipeline"
+    default_method: "auto"
+    poll_interval_s: 2.0
     concurrency_slots: 2
     deadline_s: 600.0
     image_digest: "ghcr.io/magicyuan876/tianshu-backend@sha256:3374481a036bc7dcd8c8504827c7b682664234837926213a8dd115b92c324b42"

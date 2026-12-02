@@ -23,6 +23,14 @@ class JobStatus(StrEnum):
     CANCELED = "canceled"
 
 
+TERMINAL_JOB_STATUSES = frozenset(
+    {JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED, JobStatus.CANCELED}
+)
+ACTIVE_JOB_STATUSES = frozenset(
+    {JobStatus.ACCEPTED, JobStatus.SNAPSHOTING, JobStatus.RUNNING, JobStatus.VERIFYING}
+)
+
+
 class ChunkStatus(StrEnum):
     """Chunk execution states supporting explicit failure vs `submission_unknown`."""
 
@@ -75,6 +83,19 @@ class PageManifest(BaseModel):
         return counts
 
 
+class PdfInspectSummary(BaseModel):
+    """Lightweight pre-flight PDF inspection result without full-file hashing."""
+
+    file_path: str
+    size_bytes: int = Field(ge=0)
+    page_count: int = Field(ge=1)
+    is_encrypted: bool = False
+    producer: str | None = None
+    sample_chars_first_pages: int = Field(default=0, ge=0)
+    recommended_tier: str
+    warnings: list[str] = Field(default_factory=list)
+
+
 class JobRecord(BaseModel):
     """Persisted OCR job record scoped to an `auth_scope`."""
 
@@ -86,6 +107,12 @@ class JobRecord(BaseModel):
     engine_family: str
     allow_cloud: bool
     status: JobStatus
+    expected_pages: int | None = None
+    snapshot_path: str | None = None
+    result_dir: str | None = None
+    result_md_path: str | None = None
+    page_manifest_path: str | None = None
+    error_detail: str | None = None
     created_at: str
     updated_at: str
 
