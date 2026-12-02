@@ -1,0 +1,236 @@
+{
+  "base_url": "http://127.0.0.1:8000",
+  "provenance": {
+    "image_digest": "ghcr.io/magicyuan876/tianshu-backend@sha256:3374481a036bc7dcd8c8504827c7b682664234837926213a8dd115b92c324b42",
+    "repo_commit": "46af54c0fd72d3363bd7c3b36c95fd1c0e8f46da"
+  },
+  "health": {
+    "status_code": 200,
+    "body": {
+      "status": "healthy"
+    }
+  },
+  "openapi_summary": {
+    "title": "MinerU Tianshu API",
+    "version": "2.0.0",
+    "matched_routes": {
+      "/api/v1/auth/admin/apikeys": [
+        "GET"
+      ],
+      "/api/v1/auth/apikeys": [
+        "GET",
+        "POST"
+      ],
+      "/api/v1/auth/apikeys/{key_id}": [
+        "DELETE"
+      ],
+      "/api/v1/auth/apikeys/{key_id}/webhook": [
+        "GET",
+        "PUT"
+      ],
+      "/api/v1/auth/apikeys/{key_id}/webhook/test": [
+        "POST"
+      ],
+      "/api/v1/auth/login": [
+        "POST"
+      ],
+      "/api/v1/auth/logout": [
+        "POST"
+      ],
+      "/api/v1/auth/me": [
+        "GET",
+        "PATCH"
+      ],
+      "/api/v1/auth/me/change-password": [
+        "POST"
+      ],
+      "/api/v1/auth/register": [
+        "POST"
+      ],
+      "/api/v1/auth/sso/enabled": [
+        "GET"
+      ],
+      "/api/v1/auth/system/config": [
+        "GET",
+        "POST"
+      ],
+      "/api/v1/auth/system/config/image-caption": [
+        "GET"
+      ],
+      "/api/v1/auth/system/config/image-caption/test": [
+        "POST"
+      ],
+      "/api/v1/auth/system/config/task": [
+        "GET"
+      ],
+      "/api/v1/auth/system/config/webhook": [
+        "GET"
+      ],
+      "/api/v1/auth/system/logo/upload": [
+        "POST"
+      ],
+      "/api/v1/auth/system/webhook/deliveries": [
+        "GET"
+      ],
+      "/api/v1/auth/users": [
+        "GET",
+        "POST"
+      ],
+      "/api/v1/auth/users/{user_id}": [
+        "DELETE",
+        "PATCH"
+      ],
+      "/api/v1/files/output/{file_path}": [
+        "GET"
+      ],
+      "/api/v1/files/upload/{file_path}": [
+        "GET"
+      ],
+      "/api/v1/health": [
+        "GET"
+      ],
+      "/api/v1/queue/stats": [
+        "GET"
+      ],
+      "/api/v1/queue/tasks": [
+        "GET"
+      ],
+      "/api/v1/tasks/failed/clear": [
+        "DELETE"
+      ],
+      "/api/v1/tasks/submit": [
+        "POST"
+      ],
+      "/api/v1/tasks/{task_id}": [
+        "DELETE",
+        "GET"
+      ],
+      "/api/v1/tasks/{task_id}/cancel": [
+        "POST"
+      ],
+      "/api/v1/tasks/{task_id}/children": [
+        "GET"
+      ],
+      "/api/v1/tasks/{task_id}/clear-cache": [
+        "POST"
+      ],
+      "/api/v1/tasks/{task_id}/pause": [
+        "POST"
+      ],
+      "/api/v1/tasks/{task_id}/resume": [
+        "POST"
+      ],
+      "/api/v1/tasks/{task_id}/retry": [
+        "POST"
+      ]
+    },
+    "supports_cancel_hint": true,
+    "supports_download_route_hint": true,
+    "endpoint": "/api/v1/openapi.json"
+  },
+  "auth": {
+    "mode": "login",
+    "authenticated": true,
+    "token_type": "bearer",
+    "expires_in": 3600
+  },
+  "queue_stats": {
+    "status_code": 200,
+    "keys": [
+      "stats",
+      "success",
+      "timestamp",
+      "total",
+      "user"
+    ],
+    "body": {
+      "success": true,
+      "stats": {
+        "_redis_enabled": false
+      },
+      "total": 0,
+      "timestamp": "2026-12-02T23:50:24.590020",
+      "user": "admin"
+    }
+  },
+  "submit": {
+    "status_code": 200,
+    "keys": [
+      "created_at",
+      "file_name",
+      "message",
+      "status",
+      "success",
+      "task_id",
+      "user_id"
+    ],
+    "task_id": "84e530f1-c830-4d14-a3a5-99f4cd7f0666"
+  },
+  "final_task_summary": {
+    "top_keys": [
+      "backend",
+      "completed_at",
+      "created_at",
+      "data",
+      "error_message",
+      "file_name",
+      "priority",
+      "result_path",
+      "retry_count",
+      "source_url",
+      "started_at",
+      "status",
+      "success",
+      "task_id",
+      "user_id",
+      "worker_id"
+    ],
+    "data_keys": [
+      "content",
+      "has_images",
+      "json_available",
+      "json_content",
+      "json_file",
+      "markdown_file",
+      "pdf_path"
+    ],
+    "status": "completed",
+    "backend": "pipeline",
+    "result_path_present": true,
+    "markdown_file": "result.md",
+    "content_length": 122,
+    "content_preview": "Clause 1.1: Phase 0 Contract Verification - Table Row 040302012 Page 1 has selectable text; Page 2 is intentionally blank.",
+    "has_images": false,
+    "pdf_path": "e57ebeebc9c04e6499ab850f395d3805/auto/result.pdf_layout.pdf",
+    "json_available": true,
+    "json_file": "result.json",
+    "page_json_inspection": {
+      "present": true,
+      "element_count": 2,
+      "distinct_page_indices": [
+        0,
+        1
+      ],
+      "sample_element_keys": [
+        "bbox",
+        "page_idx",
+        "text",
+        "type"
+      ]
+    }
+  },
+  "output_file_check": {
+    "unauth_status": 401,
+    "auth_status": 200,
+    "content_type": "application/pdf",
+    "bytes": 2008
+  },
+  "cancel_check": {
+    "submit_status": 200,
+    "cancel_status": 200,
+    "cancel_body": {
+      "success": true,
+      "message": "Task cancelled"
+    }
+  }
+}

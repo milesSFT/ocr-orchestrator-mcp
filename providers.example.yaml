@@ -32,7 +32,7 @@ providers:
     base_url: "http://127.0.0.1:8000"
     concurrency_slots: 2
     deadline_s: 600.0
-    image_digest: "sha256:replace-with-pinned-tianshu-digest"
+    image_digest: "ghcr.io/magicyuan876/tianshu-backend@sha256:3374481a036bc7dcd8c8504827c7b682664234837926213a8dd115b92c324b42"
   mock:
     kind: "mock"
     enabled: false
