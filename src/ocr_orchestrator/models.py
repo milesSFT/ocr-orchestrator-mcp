@@ -1,4 +1,4 @@
-"""Domain models, state enums, and deterministic spec hashing."""
+"""Domain models, state enums, deterministic spec hashing, and MCP tool schemas."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ class JobStatus(StrEnum):
     SNAPSHOTING = "snapshotting"
     RUNNING = "running"
     VERIFYING = "verifying"
+    CANCEL_REQUESTED = "cancel_requested"
     COMPLETED = "completed"
     PARTIAL = "partial"
     FAILED = "failed"
@@ -27,7 +28,13 @@ TERMINAL_JOB_STATUSES = frozenset(
     {JobStatus.COMPLETED, JobStatus.PARTIAL, JobStatus.FAILED, JobStatus.CANCELED}
 )
 ACTIVE_JOB_STATUSES = frozenset(
-    {JobStatus.ACCEPTED, JobStatus.SNAPSHOTING, JobStatus.RUNNING, JobStatus.VERIFYING}
+    {
+        JobStatus.ACCEPTED,
+        JobStatus.SNAPSHOTING,
+        JobStatus.RUNNING,
+        JobStatus.VERIFYING,
+        JobStatus.CANCEL_REQUESTED,
+    }
 )
 
 
@@ -107,11 +114,20 @@ class JobRecord(BaseModel):
     engine_family: str
     allow_cloud: bool
     status: JobStatus
+    canonical_job_id: str | None = None
+    chunk_pages: int = Field(default=25, ge=1)
+    method: str = "auto"
+    backend: str | None = None
+    provider_target: str | None = None
+    cancel_requested: bool = False
     expected_pages: int | None = None
     snapshot_path: str | None = None
     result_dir: str | None = None
     result_md_path: str | None = None
     page_manifest_path: str | None = None
+    qa_summary_path: str | None = None
+    structural_passed: bool | None = None
+    delivery_passed: bool | None = None
     error_detail: str | None = None
     created_at: str
     updated_at: str
@@ -128,8 +144,14 @@ class ChunkRecord(BaseModel):
     status: ChunkStatus
     current_generation: int = Field(ge=0)
     remote_task_id: str | None = None
+    chunk_input_path: str | None = None
+    staged_path: str | None = None
+    staged_sha256: str | None = None
+    staged_publish_path: str | None = None
     artifact_path: str | None = None
     artifact_sha256: str | None = None
+    error_detail: str | None = None
+    remote_cancel_state: str | None = None
     updated_at: str
 
 
@@ -146,6 +168,116 @@ class AttemptRecord(BaseModel):
     error_detail: str | None = None
     created_at: str
     updated_at: str
+
+
+class BackendProbeItem(BaseModel):
+    """Health, auth, and slot availability summary for one OCR backend."""
+
+    provider: str
+    available: bool
+    network_alive: bool
+    authenticated: bool
+    accepting_tasks: bool
+    egress_class: str
+    latency_ms: float
+    queue_depth: int | None = None
+    concurrency_slots: int
+    available_slots: int
+    detail: str | None = None
+
+
+class ProbeBackendsResponse(BaseModel):
+    """Structured response for `ocr_probe_backends`."""
+
+    backends: list[BackendProbeItem] = Field(default_factory=list)
+    default_engine: str | None = None
+
+
+class InspectDocumentResponse(PdfInspectSummary):
+    """Structured response for `ocr_inspect_document`."""
+
+    cloud_allowed_by_policy: bool
+    cloud_allowed_by_default: bool
+    cloud_allowed_with_override: bool
+
+
+class SubmitJobResponse(BaseModel):
+    """Structured response for `ocr_submit_job`."""
+
+    job_id: str
+    status: str
+    deduplicated: bool
+    engine: str
+    allow_cloud: bool
+    source_path: str
+
+
+class JobStatusResponse(BaseModel):
+    """Structured response for `ocr_job_status`."""
+
+    job_id: str
+    canonical_job_id: str | None = None
+    aliased: bool = False
+    status: str
+    engine_family: str
+    expected_pages: int | None = None
+    total_chunks: int
+    chunk_status_counts: dict[str, int] = Field(default_factory=dict)
+    submission_unknown_count: int = 0
+    needs_decision_count: int = 0
+    structural_passed: bool | None = None
+    delivery_passed: bool | None = None
+    result_md_path: str | None = None
+    page_manifest_path: str | None = None
+    error_detail: str | None = None
+    qa_summary: dict[str, Any] | None = None
+
+
+class ReadResultResponse(BaseModel):
+    """Structured response for bounded UTF-8 `ocr_read_result` slicing."""
+
+    job_id: str
+    status: str
+    offset: int
+    next_offset: int
+    total_bytes: int
+    eof: bool
+    content: str
+    page_manifest_summary: dict[str, Any] | None = None
+
+
+class CancelJobResponse(BaseModel):
+    """Structured response for fenced `ocr_cancel_job`."""
+
+    job_id: str
+    status: str
+    canonical_job_id: str | None = None
+    aliased_cancel: bool = False
+    already_terminal: bool = False
+    remote_tasks_canceled: int = 0
+    remote_cancels_failed: int = 0
+    chunk_status_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class JobListItem(BaseModel):
+    """Compact summary entry returned by `ocr_list_jobs`."""
+
+    job_id: str
+    status: str
+    canonical_job_id: str | None = None
+    engine_family: str
+    source_path: str
+    expected_pages: int | None = None
+    structural_passed: bool | None = None
+    delivery_passed: bool | None = None
+    created_at: str
+    updated_at: str
+
+
+class ListJobsResponse(BaseModel):
+    """Structured response for `ocr_list_jobs`."""
+
+    jobs: list[JobListItem] = Field(default_factory=list)
 
 
 def compute_params_hash(params: dict[str, Any]) -> str:

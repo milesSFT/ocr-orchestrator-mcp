@@ -77,8 +77,10 @@ def inspect_page_json(json_content: Any) -> dict[str, Any]:
     }
 
 
-def summarize_task_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Summarize returned task payload shape without embedding raw large bodies or secrets."""
+def summarize_task_payload(
+    payload: dict[str, Any], *, include_preview: bool = False
+) -> dict[str, Any]:
+    """Summarize returned task payload shape without embedding raw document text by default."""
     top_keys = sorted(payload.keys())
     data = payload.get("data") if isinstance(payload.get("data"), dict) else None
     data_keys = sorted(data.keys()) if isinstance(data, dict) else []
@@ -86,7 +88,7 @@ def summarize_task_payload(payload: dict[str, Any]) -> dict[str, Any]:
     content = target.get("content") if isinstance(target.get("content"), str) else None
     json_content = target.get("json_content")
 
-    return {
+    summary: dict[str, Any] = {
         "top_keys": top_keys,
         "data_keys": data_keys,
         "status": payload.get("status"),
@@ -94,13 +96,15 @@ def summarize_task_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "result_path_present": bool(payload.get("result_path")),
         "markdown_file": target.get("markdown_file"),
         "content_length": len(content) if content is not None else 0,
-        "content_preview": content[:240] if content else None,
         "has_images": target.get("has_images"),
         "pdf_path": target.get("pdf_path"),
         "json_available": target.get("json_available"),
         "json_file": target.get("json_file"),
         "page_json_inspection": inspect_page_json(json_content),
     }
+    if include_preview:
+        summary["content_preview"] = content[:240] if content else None
+    return summary
 
 
 def _safe_get_json(
@@ -238,26 +242,33 @@ def _submit_and_poll(
     return submit_info, last_payload
 
 
-def _probe_cancel_and_file_download(
+def _probe_output_file_download(
+    client: httpx.Client,
+    *,
+    headers: dict[str, str],
+    pdf_path: str,
+) -> dict[str, Any]:
+    unauth = client.get(f"/api/v1/files/output/{quote(pdf_path, safe='/')}")
+    auth = client.get(f"/api/v1/files/output/{quote(pdf_path, safe='/')}", headers=headers)
+    return {
+        "output_file_check": {
+            "unauth_status": unauth.status_code,
+            "auth_status": auth.status_code,
+            "content_type": auth.headers.get("content-type"),
+            "bytes": len(auth.content),
+        }
+    }
+
+
+def _probe_cancel(
     client: httpx.Client,
     *,
     headers: dict[str, str],
     sample_pdf: Path,
     backend: str,
     parse_method: str,
-    pdf_path: str | None,
 ) -> dict[str, Any]:
     extra: dict[str, Any] = {}
-    if pdf_path:
-        unauth = client.get(f"/api/v1/files/output/{quote(pdf_path, safe='/')}")
-        auth = client.get(f"/api/v1/files/output/{quote(pdf_path, safe='/')}", headers=headers)
-        extra["output_file_check"] = {
-            "unauth_status": unauth.status_code,
-            "auth_status": auth.status_code,
-            "content_type": auth.headers.get("content-type"),
-            "bytes": len(auth.content),
-        }
-
     with sample_pdf.open("rb") as fh:
         sub = client.post(
             "/api/v1/tasks/submit",
@@ -342,15 +353,22 @@ def probe_instance(
         summary = summarize_task_payload(last_payload)
         report["final_task_summary"] = summary
 
-        if probe_cancel or summary.get("pdf_path"):
+        if summary.get("pdf_path"):
             report.update(
-                _probe_cancel_and_file_download(
+                _probe_output_file_download(
+                    client,
+                    headers=headers,
+                    pdf_path=summary["pdf_path"],
+                )
+            )
+        if probe_cancel:
+            report.update(
+                _probe_cancel(
                     client,
                     headers=headers,
                     sample_pdf=sample_pdf,
                     backend=backend,
                     parse_method=parse_method,
-                    pdf_path=summary.get("pdf_path"),
                 )
             )
     return report

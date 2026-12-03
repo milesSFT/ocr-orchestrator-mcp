@@ -4,14 +4,14 @@ server:
   mcp_path: "/mcp"
   bearer_token_env: "OCR_ORCHESTRATOR_TOKEN"
   allowed_origins:
-    - "http://127.0.0.1"
-    - "http://localhost"
+    - "http://127.0.0.1:8765"
+    - "http://localhost:8765"
 
 security:
   allowed_import_roots:
-    - "./data/imports"
+    - "./imports"
   cloud_denied_roots:
-    - "./data/imports/confidential"
+    - "./imports/confidential"
   allow_cloud_default: false
   allow_job_cloud_override: false
 
@@ -29,6 +29,7 @@ providers:
   mineru_tianshu:
     kind: "mineru_tianshu_rest"
     enabled: true
+    egress_class: "local"
     base_url: "http://127.0.0.1:8000"
     username: "admin"
     password_env: "TIANSHU_ADMIN_PASSWORD"
@@ -42,5 +43,6 @@ providers:
   mock:
     kind: "mock"
     enabled: false
+    egress_class: "local"
     concurrency_slots: 4
     deadline_s: 30.0

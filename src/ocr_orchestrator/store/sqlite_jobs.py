@@ -1,4 +1,4 @@
-"""SQLite WAL state store with short transactions and generation-fenced commits."""
+"""SQLite WAL state store with short transactions, state guards, and generation fencing."""
 
 from __future__ import annotations
 
@@ -10,12 +10,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ocr_orchestrator.models import (
+    ACTIVE_JOB_STATUSES,
+    TERMINAL_JOB_STATUSES,
     AttemptRecord,
     ChunkRecord,
     ChunkStatus,
     JobRecord,
     JobStatus,
 )
+
+TERMINAL_VALUES = tuple(s.value for s in TERMINAL_JOB_STATUSES)
+TERMINAL_PLACEHOLDERS = ",".join("?" for _ in TERMINAL_VALUES)
+ACTIVE_VALUES = tuple(s.value for s in ACTIVE_JOB_STATUSES)
+ACTIVE_PLACEHOLDERS = ",".join("?" for _ in ACTIVE_VALUES)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -27,11 +34,20 @@ CREATE TABLE IF NOT EXISTS jobs (
     engine_family TEXT NOT NULL,
     allow_cloud INTEGER NOT NULL,
     status TEXT NOT NULL,
+    canonical_job_id TEXT,
+    chunk_pages INTEGER NOT NULL DEFAULT 25,
+    method TEXT NOT NULL DEFAULT 'auto',
+    backend TEXT,
+    provider_target TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
     expected_pages INTEGER,
     snapshot_path TEXT,
     result_dir TEXT,
     result_md_path TEXT,
     page_manifest_path TEXT,
+    qa_summary_path TEXT,
+    structural_passed INTEGER,
+    delivery_passed INTEGER,
     error_detail TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -39,9 +55,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_dedup
     ON jobs (auth_scope, source_sha256, params_hash);
-
-CREATE INDEX IF NOT EXISTS idx_jobs_pending_path
-    ON jobs (auth_scope, source_path, params_hash);
 
 CREATE TABLE IF NOT EXISTS job_chunks (
     chunk_id TEXT PRIMARY KEY,
@@ -52,8 +65,14 @@ CREATE TABLE IF NOT EXISTS job_chunks (
     status TEXT NOT NULL,
     current_generation INTEGER NOT NULL DEFAULT 0,
     remote_task_id TEXT,
+    chunk_input_path TEXT,
+    staged_path TEXT,
+    staged_sha256 TEXT,
+    staged_publish_path TEXT,
     artifact_path TEXT,
     artifact_sha256 TEXT,
+    error_detail TEXT,
+    remote_cancel_state TEXT,
     updated_at TEXT NOT NULL,
     UNIQUE (job_id, chunk_index)
 );
@@ -78,6 +97,12 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _opt_bool(raw: object) -> bool | None:
+    if raw is None:
+        return None
+    return bool(raw)
+
+
 def _row_to_job(row: sqlite3.Row) -> JobRecord:
     keys = set(row.keys())
     return JobRecord(
@@ -89,11 +114,22 @@ def _row_to_job(row: sqlite3.Row) -> JobRecord:
         engine_family=row["engine_family"],
         allow_cloud=bool(row["allow_cloud"]),
         status=JobStatus(row["status"]),
+        canonical_job_id=row["canonical_job_id"] if "canonical_job_id" in keys else None,
+        chunk_pages=int(row["chunk_pages"]) if "chunk_pages" in keys and row["chunk_pages"] else 25,
+        method=str(row["method"]) if "method" in keys and row["method"] else "auto",
+        backend=row["backend"] if "backend" in keys else None,
+        provider_target=row["provider_target"] if "provider_target" in keys else None,
+        cancel_requested=bool(row["cancel_requested"]) if "cancel_requested" in keys else False,
         expected_pages=row["expected_pages"] if "expected_pages" in keys else None,
         snapshot_path=row["snapshot_path"] if "snapshot_path" in keys else None,
         result_dir=row["result_dir"] if "result_dir" in keys else None,
         result_md_path=row["result_md_path"] if "result_md_path" in keys else None,
         page_manifest_path=row["page_manifest_path"] if "page_manifest_path" in keys else None,
+        qa_summary_path=row["qa_summary_path"] if "qa_summary_path" in keys else None,
+        structural_passed=(
+            _opt_bool(row["structural_passed"]) if "structural_passed" in keys else None
+        ),
+        delivery_passed=_opt_bool(row["delivery_passed"]) if "delivery_passed" in keys else None,
         error_detail=row["error_detail"] if "error_detail" in keys else None,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -116,6 +152,7 @@ def _row_to_attempt(row: sqlite3.Row) -> AttemptRecord:
 
 
 def _row_to_chunk(row: sqlite3.Row) -> ChunkRecord:
+    keys = set(row.keys())
     return ChunkRecord(
         chunk_id=row["chunk_id"],
         job_id=row["job_id"],
@@ -125,8 +162,16 @@ def _row_to_chunk(row: sqlite3.Row) -> ChunkRecord:
         status=ChunkStatus(row["status"]),
         current_generation=row["current_generation"],
         remote_task_id=row["remote_task_id"],
+        chunk_input_path=row["chunk_input_path"] if "chunk_input_path" in keys else None,
+        staged_path=row["staged_path"] if "staged_path" in keys else None,
+        staged_sha256=row["staged_sha256"] if "staged_sha256" in keys else None,
+        staged_publish_path=(
+            row["staged_publish_path"] if "staged_publish_path" in keys else None
+        ),
         artifact_path=row["artifact_path"],
         artifact_sha256=row["artifact_sha256"],
+        error_detail=row["error_detail"] if "error_detail" in keys else None,
+        remote_cancel_state=row["remote_cancel_state"] if "remote_cancel_state" in keys else None,
         updated_at=row["updated_at"],
     )
 
@@ -145,6 +190,7 @@ class SqliteJobStore:
             str(self._db_path),
             timeout=self._busy_timeout_ms / 1000.0,
             isolation_level=None,
+            check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
         try:
@@ -164,23 +210,50 @@ class SqliteJobStore:
             conn.close()
 
     def init_schema(self) -> None:
-        """Create tables and indexes idempotently, migrating missing job columns."""
+        """Create tables and indexes idempotently, migrating missing columns."""
         with self._connect(write=False) as conn:
             conn.executescript(SCHEMA_SQL)
-            existing_cols = {
-                r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
-            }
-            migrations = {
-                "expected_pages": "INTEGER",
-                "snapshot_path": "TEXT",
-                "result_dir": "TEXT",
-                "result_md_path": "TEXT",
-                "page_manifest_path": "TEXT",
-                "error_detail": "TEXT",
-            }
-            for col, col_type in migrations.items():
-                if col not in existing_cols:
-                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {col_type}")
+            self._migrate_columns(
+                conn,
+                "jobs",
+                {
+                    "canonical_job_id": "TEXT",
+                    "chunk_pages": "INTEGER NOT NULL DEFAULT 25",
+                    "method": "TEXT NOT NULL DEFAULT 'auto'",
+                    "backend": "TEXT",
+                    "provider_target": "TEXT",
+                    "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
+                    "expected_pages": "INTEGER",
+                    "snapshot_path": "TEXT",
+                    "result_dir": "TEXT",
+                    "result_md_path": "TEXT",
+                    "page_manifest_path": "TEXT",
+                    "qa_summary_path": "TEXT",
+                    "structural_passed": "INTEGER",
+                    "delivery_passed": "INTEGER",
+                    "error_detail": "TEXT",
+                },
+            )
+            self._migrate_columns(
+                conn,
+                "job_chunks",
+                {
+                    "chunk_input_path": "TEXT",
+                    "staged_path": "TEXT",
+                    "staged_sha256": "TEXT",
+                    "staged_publish_path": "TEXT",
+                    "error_detail": "TEXT",
+                    "remote_cancel_state": "TEXT",
+                },
+            )
+
+    def _migrate_columns(
+        self, conn: sqlite3.Connection, table: str, migrations: dict[str, str]
+    ) -> None:
+        existing_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col, col_type in migrations.items():
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
 
     def create_accepted_job(
         self,
@@ -190,35 +263,36 @@ class SqliteJobStore:
         params_hash: str,
         engine_family: str,
         allow_cloud: bool,
+        chunk_pages: int = 25,
+        method: str = "auto",
+        backend: str | None = None,
+        provider_target: str | None = None,
+        max_active_jobs_per_scope: int = 16,
     ) -> tuple[JobRecord, bool]:
-        """Create an `accepted` job immediately before background snapshotting."""
+        """Create a fresh `accepted` job (content-based dedup happens post-snapshot)."""
         now = _utc_now()
         with self._connect(write=True) as conn:
-            existing = conn.execute(
-                """
-                SELECT * FROM jobs
-                WHERE auth_scope = ? AND source_path = ? AND params_hash = ?
-                  AND status IN (?, ?)
-                ORDER BY created_at DESC LIMIT 1
+            active_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM jobs
+                WHERE auth_scope = ? AND canonical_job_id IS NULL
+                  AND status IN ({ACTIVE_PLACEHOLDERS})
                 """,
-                (
-                    auth_scope,
-                    source_path,
-                    params_hash,
-                    JobStatus.ACCEPTED.value,
-                    JobStatus.SNAPSHOTING.value,
-                ),
+                (auth_scope, *ACTIVE_VALUES),
             ).fetchone()
-            if existing is not None:
-                return _row_to_job(existing), False
+            if active_row and int(active_row["cnt"]) >= max_active_jobs_per_scope:
+                raise ValueError(
+                    f"Active job quota exceeded ({max_active_jobs_per_scope}) in current scope."
+                )
 
             job_id = f"job-{uuid.uuid4().hex[:12]}"
             conn.execute(
                 """
                 INSERT INTO jobs (
                     job_id, auth_scope, source_path, source_sha256, params_hash,
-                    engine_family, allow_cloud, status, created_at, updated_at
-                ) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+                    engine_family, allow_cloud, status, chunk_pages, method,
+                    backend, provider_target, cancel_requested, created_at, updated_at
+                ) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     job_id,
@@ -228,6 +302,10 @@ class SqliteJobStore:
                     engine_family,
                     int(allow_cloud),
                     JobStatus.ACCEPTED.value,
+                    chunk_pages,
+                    method,
+                    backend,
+                    provider_target,
                     now,
                     now,
                 ),
@@ -244,7 +322,7 @@ class SqliteJobStore:
         snapshot_path: str,
         expected_pages: int,
     ) -> tuple[JobRecord, str | None]:
-        """Persist snapshot SHA256/pages and detect existing matching job in same auth_scope."""
+        """Persist snapshot SHA256/pages and atomically deduplicate by content SHA256."""
         reusable = (
             JobStatus.RUNNING.value,
             JobStatus.VERIFYING.value,
@@ -256,12 +334,22 @@ class SqliteJobStore:
             job_row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if job_row is None:
                 raise KeyError(f"Unknown job_id: {job_id}")
+            if job_row["cancel_requested"] or job_row["status"] in TERMINAL_VALUES:
+                return _row_to_job(job_row), None
 
             dup = conn.execute(
                 f"""
                 SELECT * FROM jobs
-                WHERE auth_scope = ? AND source_sha256 = ? AND params_hash = ?
-                  AND job_id != ? AND status IN ({placeholders})
+                WHERE auth_scope = ? AND canonical_job_id IS NULL
+                  AND source_sha256 = ? AND params_hash = ? AND job_id != ?
+                  AND (
+                      status IN ({placeholders})
+                      OR EXISTS (
+                          SELECT 1 FROM job_chunks c
+                          WHERE c.job_id = jobs.job_id
+                            AND c.status IN (?, ?)
+                      )
+                  )
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (
@@ -270,31 +358,37 @@ class SqliteJobStore:
                     job_row["params_hash"],
                     job_id,
                     *reusable,
+                    ChunkStatus.SUBMISSION_UNKNOWN.value,
+                    ChunkStatus.NEEDS_DECISION.value,
                 ),
             ).fetchone()
             if dup is not None:
+                dup_id = str(dup["job_id"])
                 conn.execute(
                     """
                     UPDATE jobs
-                    SET source_sha256 = ?, status = ?, error_detail = ?, updated_at = ?
+                    SET source_sha256 = ?, canonical_job_id = ?, snapshot_path = NULL,
+                        status = ?, error_detail = ?, updated_at = ?
                     WHERE job_id = ?
                     """,
                     (
                         source_sha256,
+                        dup_id,
                         JobStatus.CANCELED.value,
-                        f"Deduplicated into existing job {dup['job_id']}",
+                        f"Deduplicated alias of canonical job {dup_id}",
                         now,
                         job_id,
                     ),
                 )
-                return _row_to_job(dup), str(dup["job_id"])
+                return _row_to_job(dup), dup_id
 
             conn.execute(
-                """
+                f"""
                 UPDATE jobs
                 SET source_sha256 = ?, snapshot_path = ?, expected_pages = ?,
                     status = ?, updated_at = ?
-                WHERE job_id = ?
+                WHERE job_id = ? AND cancel_requested = 0
+                  AND status NOT IN ({TERMINAL_PLACEHOLDERS})
                 """,
                 (
                     source_sha256,
@@ -303,11 +397,95 @@ class SqliteJobStore:
                     JobStatus.RUNNING.value,
                     now,
                     job_id,
+                    *TERMINAL_VALUES,
                 ),
             )
             updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             assert updated is not None
             return _row_to_job(updated), None
+
+    def claim_verifying(self, job_id: str) -> bool:
+        """Atomically transition a non-canceled `running` job into `verifying`."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, updated_at = ?
+                WHERE job_id = ? AND status = ? AND cancel_requested = 0
+                """,
+                (JobStatus.VERIFYING.value, now, job_id, JobStatus.RUNNING.value),
+            )
+            return cur.rowcount > 0
+
+    def commit_job_finalized(
+        self,
+        job_id: str,
+        status: JobStatus,
+        *,
+        result_dir: str,
+        result_md_path: str,
+        page_manifest_path: str,
+        qa_summary_path: str,
+        structural_passed: bool,
+        delivery_passed: bool,
+        error_detail: str | None = None,
+    ) -> bool:
+        """Atomically publish final outputs only while job is non-canceled `verifying`."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?,
+                    result_dir = ?,
+                    result_md_path = ?,
+                    page_manifest_path = ?,
+                    qa_summary_path = ?,
+                    structural_passed = ?,
+                    delivery_passed = ?,
+                    error_detail = ?,
+                    updated_at = ?
+                WHERE job_id = ? AND status = ? AND cancel_requested = 0
+                """,
+                (
+                    status.value,
+                    result_dir,
+                    result_md_path,
+                    page_manifest_path,
+                    qa_summary_path,
+                    int(structural_passed),
+                    int(delivery_passed),
+                    error_detail,
+                    now,
+                    job_id,
+                    JobStatus.VERIFYING.value,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def commit_job_canceled(self, job_id: str, *, error_detail: str) -> JobRecord:
+        """Transition `cancel_requested` -> `canceled` and return authoritative DB job row."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE job_id = ? AND status = ?
+                """,
+                (
+                    JobStatus.CANCELED.value,
+                    error_detail,
+                    now,
+                    job_id,
+                    JobStatus.CANCEL_REQUESTED.value,
+                ),
+            )
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown job_id: {job_id}")
+            return _row_to_job(row)
 
     def update_job_status(
         self,
@@ -317,32 +495,43 @@ class SqliteJobStore:
         result_dir: str | None = None,
         result_md_path: str | None = None,
         page_manifest_path: str | None = None,
+        qa_summary_path: str | None = None,
+        structural_passed: bool | None = None,
+        delivery_passed: bool | None = None,
         error_detail: str | None = None,
-    ) -> None:
-        """Update job status and optional result paths."""
+    ) -> bool:
+        """Update a non-terminal job's status and optional artifact metadata."""
         now = _utc_now()
         with self._connect(write=True) as conn:
-            conn.execute(
-                """
+            cur = conn.execute(
+                f"""
                 UPDATE jobs
                 SET status = ?,
                     result_dir = COALESCE(?, result_dir),
                     result_md_path = COALESCE(?, result_md_path),
                     page_manifest_path = COALESCE(?, page_manifest_path),
+                    qa_summary_path = COALESCE(?, qa_summary_path),
+                    structural_passed = COALESCE(?, structural_passed),
+                    delivery_passed = COALESCE(?, delivery_passed),
                     error_detail = COALESCE(?, error_detail),
                     updated_at = ?
-                WHERE job_id = ?
+                WHERE job_id = ? AND status NOT IN ({TERMINAL_PLACEHOLDERS})
                 """,
                 (
                     status.value,
                     result_dir,
                     result_md_path,
                     page_manifest_path,
+                    qa_summary_path,
+                    None if structural_passed is None else int(structural_passed),
+                    None if delivery_passed is None else int(delivery_passed),
                     error_detail,
                     now,
                     job_id,
+                    *TERMINAL_VALUES,
                 ),
             )
+            return cur.rowcount > 0
 
     def create_or_attach_job(
         self,
@@ -354,7 +543,7 @@ class SqliteJobStore:
         engine_family: str,
         allow_cloud: bool,
     ) -> tuple[JobRecord, bool]:
-        """Attach to an active/completed matching job in the same auth_scope, or create one."""
+        """Attach to an active/completed canonical job in the same auth_scope, or create one."""
         reusable = (
             JobStatus.ACCEPTED.value,
             JobStatus.SNAPSHOTING.value,
@@ -368,7 +557,8 @@ class SqliteJobStore:
             existing = conn.execute(
                 f"""
                 SELECT * FROM jobs
-                WHERE auth_scope = ? AND source_sha256 = ? AND params_hash = ?
+                WHERE auth_scope = ? AND canonical_job_id IS NULL
+                  AND source_sha256 = ? AND params_hash = ?
                   AND status IN ({placeholders})
                 ORDER BY created_at DESC LIMIT 1
                 """,
@@ -402,18 +592,25 @@ class SqliteJobStore:
             assert created is not None
             return _row_to_job(created), True
 
-    def register_chunks(self, job_id: str, ranges: list[tuple[int, int]]) -> list[ChunkRecord]:
-        """Register ordered `(page_start, page_end)` chunks for a job."""
+    def register_chunks(
+        self,
+        job_id: str,
+        items: list[tuple[int, int] | tuple[int, int, str | None]],
+    ) -> list[ChunkRecord]:
+        """Register ordered chunks with optional persisted split input paths."""
         now = _utc_now()
         with self._connect(write=True) as conn:
-            for idx, (page_start, page_end) in enumerate(ranges):
+            for idx, item in enumerate(items):
+                page_start = item[0]
+                page_end = item[1]
+                chunk_input_path = item[2] if len(item) >= 3 else None
                 chunk_id = f"{job_id}-c{idx:04d}"
                 conn.execute(
                     """
                     INSERT INTO job_chunks (
                         chunk_id, job_id, chunk_index, page_start, page_end,
-                        status, current_generation, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                        status, current_generation, chunk_input_path, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         chunk_id,
@@ -422,6 +619,7 @@ class SqliteJobStore:
                         page_start,
                         page_end,
                         ChunkStatus.PENDING.value,
+                        chunk_input_path,
                         now,
                     ),
                 )
@@ -437,23 +635,45 @@ class SqliteJobStore:
         chunk_id: str,
         provider_name: str,
         request_digest: str,
-    ) -> AttemptRecord:
-        """Persist a new attempt row and bump generation BEFORE sending a remote request."""
+        allow_from_unknown: bool = False,
+    ) -> AttemptRecord | None:
+        """Persist a new attempt BEFORE remote POST, enforcing chunk and job guards."""
         now = _utc_now()
         attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        allowed_prev = {ChunkStatus.PENDING.value, ChunkStatus.FAILED_RETRYABLE.value}
+        if allow_from_unknown:
+            allowed_prev.update(
+                {ChunkStatus.SUBMISSION_UNKNOWN.value, ChunkStatus.NEEDS_DECISION.value}
+            )
+
         with self._connect(write=True) as conn:
             row = conn.execute(
-                "SELECT current_generation FROM job_chunks WHERE chunk_id = ?",
+                """
+                SELECT c.current_generation, c.status AS chunk_status,
+                       j.status AS job_status, j.cancel_requested
+                FROM job_chunks c
+                JOIN jobs j ON j.job_id = c.job_id
+                WHERE c.chunk_id = ?
+                """,
                 (chunk_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Unknown chunk_id: {chunk_id}")
+            if row["cancel_requested"] or row["job_status"] in TERMINAL_VALUES:
+                return None
+            chunk_status = str(row["chunk_status"])
+            if chunk_status not in allowed_prev:
+                raise ValueError(
+                    f"Cannot begin attempt for chunk '{chunk_id}' in state '{chunk_status}'"
+                )
 
             new_gen = int(row["current_generation"]) + 1
             conn.execute(
                 """
                 UPDATE job_chunks
-                SET current_generation = ?, status = ?, remote_task_id = NULL, updated_at = ?
+                SET current_generation = ?, status = ?, remote_task_id = NULL,
+                    staged_path = NULL, staged_sha256 = NULL, staged_publish_path = NULL,
+                    error_detail = NULL, updated_at = ?
                 WHERE chunk_id = ?
                 """,
                 (new_gen, ChunkStatus.SUBMITTING.value, now, chunk_id),
@@ -495,16 +715,35 @@ class SqliteJobStore:
         generation: int,
         remote_task_id: str,
     ) -> bool:
-        """Record remote_task_id and transition to `running_remote` if generation matches."""
+        """Record remote_task_id on attempt and advance chunk only while `submitting`."""
         now = _utc_now()
         with self._connect(write=True) as conn:
+            # Always keep remote_task_id in chunk_attempts for late-response reconciliation.
+            conn.execute(
+                "UPDATE chunk_attempts SET remote_task_id = ?, updated_at = ? WHERE attempt_id = ?",
+                (remote_task_id, now, attempt_id),
+            )
             cur = conn.execute(
-                """
+                f"""
                 UPDATE job_chunks
                 SET status = ?, remote_task_id = ?, updated_at = ?
-                WHERE chunk_id = ? AND current_generation = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status = ?
+                  AND EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.job_id = job_chunks.job_id
+                        AND j.cancel_requested = 0
+                        AND j.status NOT IN ({TERMINAL_PLACEHOLDERS})
+                  )
                 """,
-                (ChunkStatus.RUNNING_REMOTE.value, remote_task_id, now, chunk_id, generation),
+                (
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    remote_task_id,
+                    now,
+                    chunk_id,
+                    generation,
+                    ChunkStatus.SUBMITTING.value,
+                    *TERMINAL_VALUES,
+                ),
             )
             if cur.rowcount == 0:
                 conn.execute(
@@ -514,12 +753,8 @@ class SqliteJobStore:
                 return False
 
             conn.execute(
-                """
-                UPDATE chunk_attempts
-                SET status = ?, remote_task_id = ?, updated_at = ?
-                WHERE attempt_id = ?
-                """,
-                (ChunkStatus.RUNNING_REMOTE.value, remote_task_id, now, attempt_id),
+                "UPDATE chunk_attempts SET status = ?, updated_at = ? WHERE attempt_id = ?",
+                (ChunkStatus.RUNNING_REMOTE.value, now, attempt_id),
             )
             return True
 
@@ -531,16 +766,23 @@ class SqliteJobStore:
         generation: int,
         reason: str,
     ) -> bool:
-        """Transition chunk to `submission_unknown` without triggering automatic retry."""
+        """Transition a `submitting` chunk to `submission_unknown` without auto-retry."""
         now = _utc_now()
         with self._connect(write=True) as conn:
             cur = conn.execute(
                 """
                 UPDATE job_chunks
-                SET status = ?, updated_at = ?
-                WHERE chunk_id = ? AND current_generation = ?
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status = ?
                 """,
-                (ChunkStatus.SUBMISSION_UNKNOWN.value, now, chunk_id, generation),
+                (
+                    ChunkStatus.SUBMISSION_UNKNOWN.value,
+                    reason,
+                    now,
+                    chunk_id,
+                    generation,
+                    ChunkStatus.SUBMITTING.value,
+                ),
             )
             if cur.rowcount == 0:
                 conn.execute(
@@ -563,6 +805,57 @@ class SqliteJobStore:
             )
             return True
 
+    def record_staging_intent(
+        self,
+        *,
+        attempt_id: str,
+        chunk_id: str,
+        generation: int,
+        staged_path: str,
+        staged_sha256: str | None = None,
+        staged_publish_path: str | None = None,
+    ) -> bool:
+        """Persist staging intent + expected manifest hash before publishing chunk outputs."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE job_chunks
+                SET status = ?, staged_path = ?, staged_sha256 = ?,
+                    staged_publish_path = ?, updated_at = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status IN (?, ?)
+                  AND EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.job_id = job_chunks.job_id
+                        AND j.cancel_requested = 0
+                        AND j.status NOT IN ({TERMINAL_PLACEHOLDERS})
+                  )
+                """,
+                (
+                    ChunkStatus.STAGING.value,
+                    staged_path,
+                    staged_sha256,
+                    staged_publish_path,
+                    now,
+                    chunk_id,
+                    generation,
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    ChunkStatus.STAGING.value,
+                    *TERMINAL_VALUES,
+                ),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "UPDATE chunk_attempts SET status = ?, updated_at = ? WHERE attempt_id = ?",
+                    (ChunkStatus.DISCARDED_STALE.value, now, attempt_id),
+                )
+                return False
+            conn.execute(
+                "UPDATE chunk_attempts SET status = ?, updated_at = ? WHERE attempt_id = ?",
+                (ChunkStatus.STAGING.value, now, attempt_id),
+            )
+            return True
+
     def commit_chunk_result(
         self,
         *,
@@ -572,14 +865,22 @@ class SqliteJobStore:
         artifact_path: str,
         artifact_sha256: str,
     ) -> bool:
-        """Atomically commit staged artifact only if `generation` is still current."""
+        """Commit published artifact only if generation, active state, and parent guard hold."""
         now = _utc_now()
         with self._connect(write=True) as conn:
             cur = conn.execute(
-                """
+                f"""
                 UPDATE job_chunks
-                SET status = ?, artifact_path = ?, artifact_sha256 = ?, updated_at = ?
-                WHERE chunk_id = ? AND current_generation = ?
+                SET status = ?, artifact_path = ?, artifact_sha256 = ?,
+                    staged_path = NULL, staged_sha256 = NULL, staged_publish_path = NULL,
+                    error_detail = NULL, updated_at = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status IN (?, ?)
+                  AND EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.job_id = job_chunks.job_id
+                        AND j.cancel_requested = 0
+                        AND j.status NOT IN ({TERMINAL_PLACEHOLDERS})
+                  )
                 """,
                 (
                     ChunkStatus.COMMITTED.value,
@@ -588,6 +889,9 @@ class SqliteJobStore:
                     now,
                     chunk_id,
                     generation,
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    ChunkStatus.STAGING.value,
+                    *TERMINAL_VALUES,
                 ),
             )
             if cur.rowcount == 0:
@@ -603,8 +907,324 @@ class SqliteJobStore:
             )
             return True
 
+    def mark_chunk_needs_decision(
+        self,
+        *,
+        attempt_id: str,
+        chunk_id: str,
+        generation: int,
+        reason: str,
+        remote_cancel_state: str | None = None,
+    ) -> bool:
+        """Park a chunk with an existing `remote_task_id` without issuing another POST."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE job_chunks
+                SET status = ?, error_detail = ?,
+                    remote_cancel_state = COALESCE(?, remote_cancel_state),
+                    updated_at = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status IN (?, ?)
+                """,
+                (
+                    ChunkStatus.NEEDS_DECISION.value,
+                    reason,
+                    remote_cancel_state,
+                    now,
+                    chunk_id,
+                    generation,
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    ChunkStatus.STAGING.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    """
+                    UPDATE chunk_attempts
+                    SET status = ?, error_detail = ?, updated_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (ChunkStatus.DISCARDED_STALE.value, reason, now, attempt_id),
+                )
+                return False
+            conn.execute(
+                """
+                UPDATE chunk_attempts
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE attempt_id = ?
+                """,
+                (ChunkStatus.NEEDS_DECISION.value, reason, now, attempt_id),
+            )
+            return True
+
+    def mark_chunk_remote_canceled(
+        self,
+        *,
+        attempt_id: str,
+        chunk_id: str,
+        generation: int,
+        reason: str,
+    ) -> bool:
+        """Record remote-confirmed cancellation for the active generation."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE job_chunks
+                SET status = ?, error_detail = ?, remote_cancel_state = 'confirmed', updated_at = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status IN (?, ?)
+                """,
+                (
+                    ChunkStatus.CANCELED.value,
+                    reason,
+                    now,
+                    chunk_id,
+                    generation,
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    ChunkStatus.STAGING.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                return False
+            conn.execute(
+                """
+                UPDATE chunk_attempts
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE attempt_id = ?
+                """,
+                (ChunkStatus.CANCELED.value, reason, now, attempt_id),
+            )
+            return True
+
+    def mark_chunk_failed(
+        self,
+        *,
+        attempt_id: str,
+        chunk_id: str,
+        generation: int,
+        permanent: bool,
+        reason: str,
+    ) -> bool:
+        """Mark attempt and chunk as retryable or permanently failed with state guard."""
+        target = ChunkStatus.FAILED_PERMANENT if permanent else ChunkStatus.FAILED_RETRYABLE
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE job_chunks
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE chunk_id = ? AND current_generation = ? AND status IN (?, ?, ?)
+                """,
+                (
+                    target.value,
+                    reason,
+                    now,
+                    chunk_id,
+                    generation,
+                    ChunkStatus.SUBMITTING.value,
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    ChunkStatus.STAGING.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    """
+                    UPDATE chunk_attempts
+                    SET status = ?, error_detail = ?, updated_at = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (ChunkStatus.DISCARDED_STALE.value, reason, now, attempt_id),
+                )
+                return False
+
+            conn.execute(
+                """
+                UPDATE chunk_attempts
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE attempt_id = ?
+                """,
+                (target.value, reason, now, attempt_id),
+            )
+            return True
+
+    def mark_chunk_prep_failed(self, chunk_id: str, reason: str) -> bool:
+        """Mark a pre-submit chunk permanently failed even before any attempt exists."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE job_chunks
+                SET status = ?, error_detail = ?, updated_at = ?
+                WHERE chunk_id = ? AND status IN (?, ?)
+                  AND EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.job_id = job_chunks.job_id
+                        AND j.status NOT IN ({TERMINAL_PLACEHOLDERS})
+                  )
+                """,
+                (
+                    ChunkStatus.FAILED_PERMANENT.value,
+                    reason,
+                    now,
+                    chunk_id,
+                    ChunkStatus.PENDING.value,
+                    ChunkStatus.FAILED_RETRYABLE.value,
+                    *TERMINAL_VALUES,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def request_job_cancel(
+        self, job_id: str, *, auth_scope: str
+    ) -> tuple[JobRecord | None, bool, bool]:
+        """Atomically record cancel intent; protect terminal and canonical aliased jobs."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ? AND auth_scope = ?",
+                (job_id, auth_scope),
+            ).fetchone()
+            if row is None:
+                return None, False, False
+            job = _row_to_job(row)
+            if job.canonical_job_id is not None:
+                return job, False, True
+            if job.status in TERMINAL_JOB_STATUSES or job.cancel_requested:
+                return job, False, False
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET cancel_requested = 1, status = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (JobStatus.CANCEL_REQUESTED.value, now, job_id),
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            assert updated is not None
+            return _row_to_job(updated), True, False
+
+    def finalize_chunk_cancel(
+        self,
+        chunk_id: str,
+        *,
+        remote_cancel_state: str | None = None,
+        detail: str | None = None,
+    ) -> ChunkStatus:
+        """Apply generation-bumped fenced cancel transition preserving uncertainty & remote IDs."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM job_chunks WHERE chunk_id = ?", (chunk_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown chunk_id: {chunk_id}")
+            current = ChunkStatus(row["status"])
+            gen = int(row["current_generation"])
+
+            if current in (
+                ChunkStatus.COMMITTED,
+                ChunkStatus.FAILED_PERMANENT,
+                ChunkStatus.CANCELED,
+                ChunkStatus.SUBMISSION_UNKNOWN,
+            ):
+                return current
+
+            if current == ChunkStatus.SUBMITTING and not row["remote_task_id"]:
+                conn.execute(
+                    """
+                    UPDATE job_chunks
+                    SET status = ?, error_detail = COALESCE(?, error_detail), updated_at = ?
+                    WHERE chunk_id = ?
+                    """,
+                    (ChunkStatus.SUBMISSION_UNKNOWN.value, detail, now, chunk_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE chunk_attempts
+                    SET status = ?, error_detail = COALESCE(?, error_detail), updated_at = ?
+                    WHERE chunk_id = ? AND generation = ?
+                    """,
+                    (ChunkStatus.SUBMISSION_UNKNOWN.value, detail, now, chunk_id, gen),
+                )
+                return ChunkStatus.SUBMISSION_UNKNOWN
+
+            new_gen = gen + 1
+            if current in (ChunkStatus.PENDING, ChunkStatus.FAILED_RETRYABLE):
+                target = ChunkStatus.CANCELED
+            elif remote_cancel_state == "confirmed":
+                target = ChunkStatus.CANCELED
+            else:
+                target = ChunkStatus.NEEDS_DECISION
+
+            conn.execute(
+                """
+                UPDATE job_chunks
+                SET status = ?, current_generation = ?, staged_path = NULL,
+                    staged_sha256 = NULL, staged_publish_path = NULL,
+                    remote_cancel_state = COALESCE(?, remote_cancel_state),
+                    error_detail = COALESCE(?, error_detail),
+                    updated_at = ?
+                WHERE chunk_id = ?
+                """,
+                (target.value, new_gen, remote_cancel_state, detail, now, chunk_id),
+            )
+            conn.execute(
+                """
+                UPDATE chunk_attempts
+                SET status = ?, error_detail = COALESCE(?, error_detail), updated_at = ?
+                WHERE chunk_id = ? AND generation = ?
+                """,
+                (target.value, detail, now, chunk_id, gen),
+            )
+            return target
+
+    def count_outstanding_remote_chunks(self, provider_name: str) -> int:
+        """Count chunks currently occupying or potentially occupying remote capacity."""
+        active_remote = (
+            ChunkStatus.RUNNING_REMOTE.value,
+            ChunkStatus.SUBMISSION_UNKNOWN.value,
+            ChunkStatus.NEEDS_DECISION.value,
+            ChunkStatus.STAGING.value,
+        )
+        placeholders = ",".join("?" for _ in active_remote)
+        with self._connect(write=False) as conn:
+            row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM job_chunks c
+                JOIN jobs j ON j.job_id = c.job_id
+                WHERE j.canonical_job_id IS NULL
+                  AND j.engine_family = ?
+                  AND c.status IN ({placeholders})
+                """,
+                (provider_name, *active_remote),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def resolve_job(self, job_id: str, *, auth_scope: str) -> tuple[JobRecord | None, bool]:
+        """Resolve `job_id` or its canonical target strictly inside `auth_scope`."""
+        with self._connect(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ? AND auth_scope = ?",
+                (job_id, auth_scope),
+            ).fetchone()
+            if row is None:
+                return None, False
+            job = _row_to_job(row)
+            if job.canonical_job_id is None:
+                return job, False
+            canon_row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ? AND auth_scope = ?",
+                (job.canonical_job_id, auth_scope),
+            ).fetchone()
+            if canon_row is None:
+                return None, True
+            return _row_to_job(canon_row), True
+
     def get_job(self, job_id: str, *, auth_scope: str) -> JobRecord | None:
-        """Fetch a job record strictly within the caller's `auth_scope`."""
+        """Fetch an exact job record strictly within the caller's `auth_scope`."""
         with self._connect(write=False) as conn:
             row = conn.execute(
                 "SELECT * FROM jobs WHERE job_id = ? AND auth_scope = ?",
@@ -617,6 +1237,19 @@ class SqliteJobStore:
         with self._connect(write=False) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return _row_to_job(row) if row is not None else None
+
+    def get_recoverable_jobs(self) -> list[JobRecord]:
+        """Return canonical active jobs that need startup reconciliation or recovery."""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM jobs
+                WHERE canonical_job_id IS NULL AND status IN ({ACTIVE_PLACEHOLDERS})
+                ORDER BY created_at ASC
+                """,
+                (*ACTIVE_VALUES,),
+            ).fetchall()
+            return [_row_to_job(r) for r in rows]
 
     def get_chunks(self, job_id: str) -> list[ChunkRecord]:
         """List chunks for a job ordered by `chunk_index`."""
@@ -654,61 +1287,6 @@ class SqliteJobStore:
             ).fetchall()
             return [_row_to_attempt(r) for r in rows]
 
-    def mark_chunk_failed(
-        self,
-        *,
-        attempt_id: str,
-        chunk_id: str,
-        generation: int,
-        permanent: bool,
-        reason: str,
-    ) -> bool:
-        """Mark attempt and chunk as retryable or permanently failed when generation matches."""
-        target = ChunkStatus.FAILED_PERMANENT if permanent else ChunkStatus.FAILED_RETRYABLE
-        now = _utc_now()
-        with self._connect(write=True) as conn:
-            cur = conn.execute(
-                """
-                UPDATE job_chunks
-                SET status = ?, updated_at = ?
-                WHERE chunk_id = ? AND current_generation = ?
-                """,
-                (target.value, now, chunk_id, generation),
-            )
-            if cur.rowcount == 0:
-                conn.execute(
-                    """
-                    UPDATE chunk_attempts
-                    SET status = ?, error_detail = ?, updated_at = ?
-                    WHERE attempt_id = ?
-                    """,
-                    (ChunkStatus.DISCARDED_STALE.value, reason, now, attempt_id),
-                )
-                return False
-
-            conn.execute(
-                """
-                UPDATE chunk_attempts
-                SET status = ?, error_detail = ?, updated_at = ?
-                WHERE attempt_id = ?
-                """,
-                (target.value, reason, now, attempt_id),
-            )
-            return True
-
-    def mark_chunk_canceled(self, chunk_id: str) -> None:
-        """Mark a non-committed chunk as canceled."""
-        now = _utc_now()
-        with self._connect(write=True) as conn:
-            conn.execute(
-                """
-                UPDATE job_chunks
-                SET status = ?, updated_at = ?
-                WHERE chunk_id = ? AND status != ?
-                """,
-                (ChunkStatus.CANCELED.value, now, chunk_id, ChunkStatus.COMMITTED.value),
-            )
-
     def get_reattachable_chunks(self) -> list[ChunkRecord]:
         """Return chunks currently in `running_remote` with an assigned `remote_task_id`."""
         with self._connect(write=False) as conn:
@@ -723,17 +1301,18 @@ class SqliteJobStore:
             return [_row_to_chunk(r) for r in rows]
 
     def reconcile_on_startup(self) -> dict[str, int]:
-        """Mark dangling `submitting` chunks as `submission_unknown` (never auto-retry)."""
+        """Mark dangling `submitting` chunks as `submission_unknown` and summarize recovery work."""
         now = _utc_now()
         with self._connect(write=True) as conn:
             cur = conn.execute(
                 """
                 UPDATE job_chunks
-                SET status = ?, updated_at = ?
+                SET status = ?, error_detail = ?, updated_at = ?
                 WHERE status = ? AND remote_task_id IS NULL
                 """,
                 (
                     ChunkStatus.SUBMISSION_UNKNOWN.value,
+                    "Process restarted before remote_task_id was recorded",
                     now,
                     ChunkStatus.SUBMITTING.value,
                 ),
@@ -758,7 +1337,20 @@ class SqliteJobStore:
                 """,
                 (ChunkStatus.RUNNING_REMOTE.value,),
             ).fetchone()
+            staging_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM job_chunks WHERE status = ?",
+                (ChunkStatus.STAGING.value,),
+            ).fetchone()
+            rec_jobs_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM jobs
+                WHERE canonical_job_id IS NULL AND status IN ({ACTIVE_PLACEHOLDERS})
+                """,
+                (*ACTIVE_VALUES,),
+            ).fetchone()
             return {
                 "marked_unknown": int(cur.rowcount),
                 "reattachable_remote": int(reattach_row["cnt"]) if reattach_row else 0,
+                "staging_chunks": int(staging_row["cnt"]) if staging_row else 0,
+                "recoverable_jobs": int(rec_jobs_row["cnt"]) if rec_jobs_row else 0,
             }

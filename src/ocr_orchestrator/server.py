@@ -1,12 +1,12 @@
-"""Single-process resident Streamable HTTP MCP server for ocr-orchestrator-mcp."""
+"""Single-process stateless Streamable HTTP MCP server with Resource Skill & Schema 2020-12."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextvars
-import hashlib
 import hmac
-import json
+import ipaddress
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,38 +21,136 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ocr_orchestrator.config import OrchestratorConfig, PathAccessDeniedError, load_config
-from ocr_orchestrator.pipeline.pdf_utils import PdfValidationError
+from ocr_orchestrator.config import OrchestratorConfig, load_config
+from ocr_orchestrator.models import (
+    CancelJobResponse,
+    InspectDocumentResponse,
+    JobStatusResponse,
+    ListJobsResponse,
+    ProbeBackendsResponse,
+    ReadResultResponse,
+    SubmitJobResponse,
+)
 from ocr_orchestrator.pipeline.scheduler import DEFAULT_READ_LIMIT_BYTES, JobScheduler
 from ocr_orchestrator.providers import MineruTianshuProvider, MockProvider
 
-_AUTH_SCOPE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "ocr_auth_scope", default="local"
+_AUTH_SCOPE_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ocr_auth_scope", default=None
+)
+SINGLETON_HEADERS = frozenset({"host", "origin", "authorization", "content-length"})
+SKILL_RESOURCE_URI = "skill://ocr-orchestrator/SKILL.md"
+SKILL_FILE_PATH = (
+    Path(__file__).resolve().parents[2] / "skills" / "ocr-orchestrator" / "SKILL.md"
 )
 
 
+class _BodyLimitExceededError(Exception):
+    """Raised internally when streamed ASGI body bytes exceed `max_request_body_bytes`."""
+
+
 def _current_auth_scope() -> str:
-    return _AUTH_SCOPE_VAR.get()
+    scope = _AUTH_SCOPE_VAR.get()
+    if not scope:
+        raise PermissionError("Unauthenticated or missing auth_scope in tool execution context.")
+    return scope
+
+
+def _load_skill_markdown() -> str:
+    if SKILL_FILE_PATH.is_file():
+        return SKILL_FILE_PATH.read_text(encoding="utf-8")
+    return (
+        "# OCR Orchestrator Workflow\n"
+        "1. Call ocr_probe_backends\n"
+        "2. Call ocr_inspect_document\n"
+        "3. Call ocr_submit_job -> track job_id\n"
+        "4. Poll ocr_job_status with backoff\n"
+        "5. Paginate via ocr_read_result(offset, limit)\n"
+    )
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]")
+    if norm == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin_tuple(raw: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlparse(raw.strip())
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, parsed.hostname.lower(), effective_port
 
 
 def _origin_allowed(origin: str, allowed_origins: list[str]) -> bool:
-    parsed = urlparse(origin)
-    if not parsed.scheme or not parsed.hostname:
+    target = _origin_tuple(origin)
+    if target is None:
         return False
-    origin_base = f"{parsed.scheme}://{parsed.hostname}".lower()
-    origin_full = f"{origin_base}:{parsed.port}" if parsed.port else origin_base
-
     for allowed in allowed_origins:
-        norm = allowed.rstrip("/").lower()
-        if origin_full == norm or origin_base == norm:
+        allowed_tuple = _origin_tuple(allowed)
+        if allowed_tuple is not None and target == allowed_tuple:
             return True
     return False
 
 
+def _extract_host_parts(host_header: str) -> tuple[str, str] | None:
+    raw = host_header.strip().lower()
+    if not raw or any(ch.isspace() for ch in raw) or "@" in raw or "/" in raw:
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return None
+        hostname = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest and not rest.startswith(":"):
+            return None
+        return hostname, raw
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        if not port_part.isdigit():
+            return None
+        return host_part, raw
+    return raw, raw
+
+
+def _host_allowed(host_header: str | None, allowed_hosts: list[str]) -> bool:
+    if not host_header or not allowed_hosts:
+        return False
+    parts = _extract_host_parts(host_header)
+    if parts is None:
+        return False
+    hostname, full_host = parts
+    for allowed in allowed_hosts:
+        norm = allowed.strip().lower()
+        if not norm:
+            continue
+        if ":" in norm and not (norm.startswith("[") and norm.endswith("]")):
+            if full_host == norm:
+                return True
+        else:
+            stripped_allowed = norm.strip("[]")
+            if hostname == stripped_allowed:
+                return True
+    return False
+
+
 class SecurityMiddleware:
-    """ASGI security boundary enforcing Bearer auth and Origin validation on `/mcp`."""
+    """ASGI boundary enforcing Host, exact Origin, Bearer auth, and body byte limits."""
 
     def __init__(
         self,
@@ -60,13 +158,21 @@ class SecurityMiddleware:
         *,
         mcp_path: str,
         bearer_token_env: str,
-        allowed_origins: list[str],
+        auth_principal_id: str = "default-bearer",
+        auth_tokens: dict[str, str] | None = None,
+        allowed_hosts: list[str] | None = None,
+        allowed_origins: list[str] | None = None,
+        max_request_body_bytes: int = 1_048_576,
         dev_no_auth: bool = False,
     ) -> None:
         self._app = app
         self._mcp_path = mcp_path.rstrip("/") or "/mcp"
         self._token_env = bearer_token_env
-        self._allowed_origins = allowed_origins
+        self._auth_principal_id = auth_principal_id
+        self._auth_tokens = dict(auth_tokens or {})
+        self._allowed_hosts = list(allowed_hosts or ["127.0.0.1", "localhost"])
+        self._allowed_origins = list(allowed_origins or [])
+        self._max_body_bytes = max_request_body_bytes
         self._dev_no_auth = dev_no_auth
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -74,44 +180,111 @@ class SecurityMiddleware:
             await self._app(scope, receive, send)
             return
 
+        grouped_headers: dict[str, list[str]] = {}
+        for k, v in scope.get("headers", ()):
+            name = k.decode("latin1").lower()
+            if name in SINGLETON_HEADERS:
+                vals = grouped_headers.setdefault(name, [])
+                vals.append(v.decode("latin1"))
+                if len(vals) > 1:
+                    await JSONResponse(
+                        {"error": f"Duplicate '{name}' header rejected"}, status_code=400
+                    )(scope, receive, send)
+                    return
+
+        host_header = (grouped_headers.get("host") or [None])[0]
+        if not _host_allowed(host_header, self._allowed_hosts):
+            await JSONResponse({"error": "Host header not allowed"}, status_code=403)(
+                scope, receive, send
+            )
+            return
+
         path = str(scope.get("path") or "").rstrip("/") or "/"
-        if path == "/healthz":
+        method = str(scope.get("method") or "").upper()
+        if path == "/healthz" and method == "GET":
             await self._app(scope, receive, send)
             return
 
-        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope["headers"]}
-        origin = headers.get("origin")
-        if origin and not _origin_allowed(origin, self._allowed_origins):
-            resp = JSONResponse({"error": "Origin not allowed"}, status_code=403)
-            await resp(scope, receive, send)
+        origin = (grouped_headers.get("origin") or [None])[0]
+        if origin is not None and not _origin_allowed(origin, self._allowed_origins):
+            await JSONResponse({"error": "Origin not allowed"}, status_code=403)(
+                scope, receive, send
+            )
             return
 
-        auth_scope = self._authenticate(headers.get("authorization"))
+        auth_header = (grouped_headers.get("authorization") or [None])[0]
+        auth_scope = self._authenticate(auth_header)
         if auth_scope is None:
-            resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
-            await resp(scope, receive, send)
+            await JSONResponse({"error": "Unauthorized"}, status_code=401)(scope, receive, send)
             return
+
+        cl_header = (grouped_headers.get("content-length") or [None])[0]
+        if cl_header is not None:
+            if not cl_header.strip().isdigit():
+                await JSONResponse({"error": "Invalid Content-Length"}, status_code=400)(
+                    scope, receive, send
+                )
+                return
+            if int(cl_header.strip()) > self._max_body_bytes:
+                await JSONResponse({"error": "Request body too large"}, status_code=413)(
+                    scope, receive, send
+                )
+                return
+
+        total_read = 0
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal total_read
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body", b"")
+                total_read += len(body)
+                if total_read > self._max_body_bytes:
+                    raise _BodyLimitExceededError()
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
 
         token_ctx = _AUTH_SCOPE_VAR.set(auth_scope)
         try:
-            await self._app(scope, receive, send)
+            await self._app(scope, limited_receive, tracked_send)
+        except _BodyLimitExceededError:
+            if not response_started:
+                await JSONResponse({"error": "Request body too large"}, status_code=413)(
+                    scope, receive, send
+                )
         finally:
             _AUTH_SCOPE_VAR.reset(token_ctx)
 
     def _authenticate(self, auth_header: str | None) -> str | None:
         if self._dev_no_auth:
-            return "dev-local"
-        expected = os.environ.get(self._token_env, "").strip()
-        if not expected or not auth_header:
+            return "principal:dev-local"
+        if not auth_header:
             return None
         prefix = "Bearer "
         if not auth_header.startswith(prefix):
             return None
         presented = auth_header[len(prefix) :].strip()
-        if not hmac.compare_digest(presented, expected):
+        if not presented:
             return None
-        digest = hashlib.sha256(presented.encode("utf-8")).hexdigest()[:12]
-        return f"bearer:{digest}"
+        presented_bytes = presented.encode("utf-8")
+
+        if self._auth_tokens:
+            for principal_id, env_var in self._auth_tokens.items():
+                expected = os.environ.get(env_var, "").strip()
+                if expected and hmac.compare_digest(presented_bytes, expected.encode("utf-8")):
+                    return f"principal:{principal_id}"
+            return None
+
+        expected = os.environ.get(self._token_env, "").strip()
+        if expected and hmac.compare_digest(presented_bytes, expected.encode("utf-8")):
+            return f"principal:{self._auth_principal_id}"
+        return None
 
 
 def build_providers_from_config(config: OrchestratorConfig) -> dict[str, Any]:
@@ -123,98 +296,110 @@ def build_providers_from_config(config: OrchestratorConfig) -> dict[str, Any]:
         if pcfg.kind == "mineru_tianshu_rest":
             providers[name] = MineruTianshuProvider(name, pcfg)
         elif pcfg.kind == "mock":
-            providers[name] = MockProvider(name, concurrency_slots=pcfg.concurrency_slots)
+            providers[name] = MockProvider(
+                name,
+                concurrency_slots=pcfg.concurrency_slots,
+                egress_class=pcfg.egress_class,
+            )
         else:
             raise ValueError(f"Unsupported provider kind in Phase 1: {pcfg.kind}")
     return providers
 
 
 def create_mcp_server(config: OrchestratorConfig, scheduler: JobScheduler) -> FastMCP:
-    """Create FastMCP instance and register all 7 Phase 1 orchestration tools."""
+    """Create stateless JSON-response FastMCP instance with SKILL.md resource & schemas."""
+    instructions = (
+        "Async OCR control plane. Always inspect documents before submitting, poll job_id "
+        "handles with exponential backoff, stop on submission_unknown, verify structural_passed "
+        f"and delivery_passed gates, and read outputs in bounded chunks. Full runbook: "
+        f"read resource `{SKILL_RESOURCE_URI}`."
+    )
     mcp = FastMCP(
         "ocr-orchestrator-mcp",
+        instructions=instructions,
         streamable_http_path=config.server.mcp_path,
+        stateless_http=True,
+        json_response=True,
+        # Host & exact Origin validation are enforced in outer SecurityMiddleware.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 
-    @mcp.tool()
-    async def ocr_probe_backends() -> str:
+    @mcp.resource(SKILL_RESOURCE_URI, mime_type="text/markdown")
+    def ocr_orchestrator_skill() -> str:
+        """Serve the canonical SKILL.md runbook over MCP resources without drift."""
+        return _load_skill_markdown()
+
+    @mcp.tool(structured_output=True)
+    async def ocr_probe_backends() -> ProbeBackendsResponse:
         """Probe configured OCR backends for live health, queue depth, and concurrency slots."""
+        _current_auth_scope()
         res = await scheduler.probe_backends()
-        return json.dumps(res, indent=2, ensure_ascii=False)
+        return ProbeBackendsResponse.model_validate(res)
 
-    @mcp.tool()
-    async def ocr_inspect_document(file_path: str) -> str:
+    @mcp.tool(structured_output=True)
+    async def ocr_inspect_document(file_path: str) -> InspectDocumentResponse:
         """Inspect a PDF inside allowed_import_roots for page count, producer, and tier."""
-        try:
-            res = await scheduler.inspect_document(file_path)
-            return json.dumps(res, indent=2, ensure_ascii=False)
-        except (PathAccessDeniedError, PdfValidationError, ValueError) as exc:
-            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        _current_auth_scope()
+        res = await scheduler.inspect_document(file_path)
+        return InspectDocumentResponse.model_validate(res)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     async def ocr_submit_job(
         file_path: str,
         engine: str = "auto",
         chunk_pages: int = 25,
         method: str = "auto",
-        allow_cloud: bool = False,
-    ) -> str:
-        """Submit an asynchronous chunked OCR job and immediately return `job_id`."""
-        try:
-            res = await scheduler.submit_job(
-                auth_scope=_current_auth_scope(),
-                raw_file_path=file_path,
-                engine=engine,
-                chunk_pages=chunk_pages,
-                method=method,
-                allow_cloud=allow_cloud,
-            )
-            return json.dumps(res, indent=2, ensure_ascii=False)
-        except (PathAccessDeniedError, PdfValidationError, ValueError) as exc:
-            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        allow_cloud: bool | None = None,
+    ) -> SubmitJobResponse:
+        """Submit an asynchronous chunked OCR job and immediately return a durable `job_id`."""
+        res = await scheduler.submit_job(
+            auth_scope=_current_auth_scope(),
+            raw_file_path=file_path,
+            engine=engine,
+            chunk_pages=chunk_pages,
+            method=method,
+            allow_cloud=allow_cloud,
+        )
+        return SubmitJobResponse.model_validate(res)
 
-    @mcp.tool()
-    async def ocr_job_status(job_id: str) -> str:
-        """Query async job status, chunk state counts, and structural QA summary."""
-        try:
-            res = scheduler.get_job_status(auth_scope=_current_auth_scope(), job_id=job_id)
-            return json.dumps(res, indent=2, ensure_ascii=False)
-        except KeyError as exc:
-            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+    @mcp.tool(structured_output=True)
+    async def ocr_job_status(job_id: str) -> JobStatusResponse:
+        """Query async job status, chunk state counts, and structural/delivery QA summary."""
+        auth_scope = _current_auth_scope()
+        res = await asyncio.to_thread(
+            scheduler.get_job_status, auth_scope=auth_scope, job_id=job_id
+        )
+        return JobStatusResponse.model_validate(res)
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True)
     async def ocr_read_result(
         job_id: str,
         offset: int = 0,
         limit: int = DEFAULT_READ_LIMIT_BYTES,
-    ) -> str:
+    ) -> ReadResultResponse:
         """Read a bounded UTF-8 slice of a job's Markdown output within `auth_scope`."""
-        try:
-            res = scheduler.read_result(
-                auth_scope=_current_auth_scope(),
-                job_id=job_id,
-                offset=offset,
-                limit=limit,
-            )
-            return json.dumps(res, indent=2, ensure_ascii=False)
-        except (KeyError, FileNotFoundError, ValueError) as exc:
-            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        auth_scope = _current_auth_scope()
+        res = await asyncio.to_thread(
+            scheduler.read_result,
+            auth_scope=auth_scope,
+            job_id=job_id,
+            offset=offset,
+            limit=limit,
+        )
+        return ReadResultResponse.model_validate(res)
 
-    @mcp.tool()
-    async def ocr_cancel_job(job_id: str) -> str:
+    @mcp.tool(structured_output=True)
+    async def ocr_cancel_job(job_id: str) -> CancelJobResponse:
         """Cancel an active job locally and request cancellation on remote tasks."""
-        try:
-            res = await scheduler.cancel_job(auth_scope=_current_auth_scope(), job_id=job_id)
-            return json.dumps(res, indent=2, ensure_ascii=False)
-        except KeyError as exc:
-            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        res = await scheduler.cancel_job(auth_scope=_current_auth_scope(), job_id=job_id)
+        return CancelJobResponse.model_validate(res)
 
-    @mcp.tool()
-    async def ocr_list_jobs(limit: int = 20) -> str:
+    @mcp.tool(structured_output=True)
+    async def ocr_list_jobs(limit: int = 20) -> ListJobsResponse:
         """List recent OCR jobs belonging to the caller's `auth_scope`."""
-        res = scheduler.list_jobs(auth_scope=_current_auth_scope(), limit=limit)
-        return json.dumps(res, indent=2, ensure_ascii=False)
+        auth_scope = _current_auth_scope()
+        res = await asyncio.to_thread(scheduler.list_jobs, auth_scope=auth_scope, limit=limit)
+        return ListJobsResponse.model_validate(res)
 
     return mcp
 
@@ -224,8 +409,16 @@ def create_asgi_app(
     *,
     scheduler: JobScheduler | None = None,
     dev_no_auth: bool = False,
+    bind_host: str | None = None,
 ) -> ASGIApp:
-    """Build the full Starlette + FastMCP ASGI app wrapped with SecurityMiddleware."""
+    """Build the full Starlette + stateless FastMCP ASGI app wrapped with SecurityMiddleware."""
+    config.validate_runtime_invariants()
+    effective_host = bind_host or config.server.host
+    if dev_no_auth and not _is_loopback_host(effective_host):
+        raise ValueError(
+            f"Refusing dev_no_auth=True on non-loopback bind host '{effective_host}'."
+        )
+
     active_scheduler = scheduler or JobScheduler(
         config, providers=build_providers_from_config(config)
     )
@@ -233,7 +426,9 @@ def create_asgi_app(
     inner_mcp_app = mcp.streamable_http_app()
 
     async def _healthz(_request: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok", "service": "ocr-orchestrator-mcp"})
+        return JSONResponse(
+            {"status": "ok", "service": "ocr-orchestrator-mcp", "stateless_http": True}
+        )
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -255,13 +450,19 @@ def create_asgi_app(
         starlette_app,
         mcp_path=config.server.mcp_path,
         bearer_token_env=config.server.bearer_token_env,
+        auth_principal_id=config.server.auth_principal_id,
+        auth_tokens=config.server.auth_tokens,
+        allowed_hosts=config.server.allowed_hosts,
         allowed_origins=config.server.allowed_origins,
+        max_request_body_bytes=config.server.max_request_body_bytes,
         dev_no_auth=dev_no_auth,
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run resident Streamable HTTP OCR MCP server")
+    parser = argparse.ArgumentParser(
+        description="Run stateless Streamable HTTP OCR MCP server"
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -273,7 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dev-no-auth",
         action="store_true",
-        help="Disable Bearer token check for local development only",
+        help="Disable Bearer token check for local loopback development only",
     )
     return parser
 
@@ -284,13 +485,19 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host or cfg.server.host
     port = args.port or cfg.server.port
 
-    if not args.dev_no_auth and not os.environ.get(cfg.server.bearer_token_env, "").strip():
+    if args.dev_no_auth and not _is_loopback_host(host):
         raise SystemExit(
-            f"Refusing to start without {cfg.server.bearer_token_env} set "
-            "(pass --dev-no-auth only for local dev)."
+            f"Refusing --dev-no-auth on non-loopback host '{host}' (loopback only)."
         )
 
-    app = create_asgi_app(cfg, dev_no_auth=args.dev_no_auth)
+    if not args.dev_no_auth and not cfg.server.auth_tokens:
+        if not os.environ.get(cfg.server.bearer_token_env, "").strip():
+            raise SystemExit(
+                f"Refusing to start without {cfg.server.bearer_token_env} set "
+                "(pass --dev-no-auth only on loopback hosts)."
+            )
+
+    app = create_asgi_app(cfg, dev_no_auth=args.dev_no_auth, bind_host=host)
     uvicorn.run(app, host=host, port=port, log_level="info")
     return 0
 
