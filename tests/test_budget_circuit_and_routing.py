@@ -340,3 +340,45 @@ async def test_cloud_budget_released_on_cancel_and_submission_unknown_trips_brea
         assert sched.get_circuit_breaker("local_mock").state == "open"
     finally:
         await sched.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_process_chunk_safe_pre_submit_error_releases_half_open_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 200.0
+    monkeypatch.setattr("ocr_orchestrator.pipeline.routing.time.monotonic", lambda: now)
+
+    cfg = _make_hybrid_config(tmp_path, allow_cloud_default=False)
+    local_mock = MockProvider("local_mock", egress_class="local")
+    sched = JobScheduler(cfg, providers={"local_mock": local_mock}, use_process_pool=False)
+    await sched.startup()
+    try:
+        cb = sched.get_circuit_breaker("local_mock")
+        cb.record_failure()
+        cb.record_failure()
+        assert cb.state == "open"
+        now += 120.0
+        assert cb.state == "half_open"
+        assert cb.allow_request() is True
+        assert cb.allow_request() is False
+
+        job, _ = sched._store.create_accepted_job(
+            auth_scope="local",
+            source_path="/imports/missing.pdf",
+            params_hash="p-miss",
+            engine_family="local_mock",
+            allow_cloud=False,
+        )
+        chunk = sched._store.register_chunks(job.job_id, [(1, 1)])[0]
+        await sched._process_chunk_safe(
+            job.job_id,
+            chunk,
+            tmp_path / "does_not_exist.pdf",
+            local_mock,
+            "auto",
+            "pipeline",
+        )
+        assert cb.allow_request() is True
+    finally:
+        await sched.shutdown()

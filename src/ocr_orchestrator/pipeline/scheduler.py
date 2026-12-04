@@ -265,13 +265,13 @@ class JobScheduler:
         recoverable_jobs = await self._db(self._store.get_recoverable_jobs)
         for job in recoverable_jobs:
             if job.status in (JobStatus.ACCEPTED, JobStatus.SNAPSHOTING):
+                await self._settle_cloud_budget_if_needed(job, [])
                 await self._db(
                     self._store.update_job_status,
                     job.job_id,
                     JobStatus.FAILED,
                     error_detail="Process restarted before input snapshot completed",
                 )
-                await self._settle_cloud_budget_if_needed(job, [])
                 continue
             if job.status == JobStatus.CANCEL_REQUESTED:
                 self._launch_job_task(job.job_id, self._recover_cancel_job(job))
@@ -627,16 +627,16 @@ class JobScheduler:
             raise
         except Exception as exc:
             self.get_circuit_breaker(provider.name).release_probe()
+            with contextlib.suppress(Exception):
+                cur_job = await self._db(self._store.get_job_internal, job_id)
+                cur_chunks = await self._db(self._store.get_chunks, job_id)
+                await self._settle_cloud_budget_if_needed(cur_job or job, cur_chunks)
             await self._db(
                 self._store.update_job_status,
                 job_id,
                 JobStatus.FAILED,
                 error_detail=str(exc),
             )
-            with contextlib.suppress(Exception):
-                cur_job = await self._db(self._store.get_job_internal, job_id)
-                cur_chunks = await self._db(self._store.get_chunks, job_id)
-                await self._settle_cloud_budget_if_needed(cur_job or job, cur_chunks)
 
     async def _recover_cancel_job(self, job: JobRecord) -> None:
         try:
@@ -644,6 +644,9 @@ class JobScheduler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            with contextlib.suppress(Exception):
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
             await self._db(
                 self._store.commit_job_canceled,
                 job.job_id,
@@ -655,17 +658,19 @@ class JobScheduler:
         try:
             provider = self._providers.get(job.engine_family)
             if provider is None:
+                await self._settle_cloud_budget_if_needed(job, [])
                 await self._db(
                     self._store.update_job_status,
                     job.job_id,
                     JobStatus.FAILED,
                     error_detail=f"Recovery failed: provider '{job.engine_family}' not registered",
                 )
-                await self._settle_cloud_budget_if_needed(job, [])
                 return
 
             current_target = getattr(provider, "target_identity", provider.name)
             if not job.provider_target or current_target != job.provider_target:
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
                 await self._db(
                     self._store.update_job_status,
                     job.job_id,
@@ -675,8 +680,6 @@ class JobScheduler:
                         f"(persisted={job.provider_target!r}, current={current_target!r})"
                     ),
                 )
-                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
-                await self._settle_cloud_budget_if_needed(job, cur_chunks)
                 return
 
             current_cloud_allowed = is_cloud_allowed(
@@ -688,14 +691,14 @@ class JobScheduler:
             try:
                 self._check_provider_egress(provider, allow_cloud=effective_cloud)
             except PathAccessDeniedError as exc:
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
                 await self._db(
                     self._store.update_job_status,
                     job.job_id,
                     JobStatus.FAILED,
                     error_detail=f"Recovery blocked by current egress policy: {exc}",
                 )
-                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
-                await self._settle_cloud_budget_if_needed(job, cur_chunks)
                 return
 
             self._ensure_provider_semaphores(provider.name)
@@ -709,15 +712,15 @@ class JobScheduler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            with contextlib.suppress(Exception):
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
             await self._db(
                 self._store.update_job_status,
                 job.job_id,
                 JobStatus.FAILED,
                 error_detail=f"Recovery coordinator error: {exc}",
             )
-            with contextlib.suppress(Exception):
-                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
-                await self._settle_cloud_budget_if_needed(job, cur_chunks)
 
     async def _recover_staging_chunk(
         self, job: JobRecord, chunk: ChunkRecord, provider: OcrProvider
@@ -868,7 +871,9 @@ class JobScheduler:
     ) -> None:
         assert chunk.remote_task_id is not None
         inflight_sem = self._inflight_sems[provider.name]
-        is_final = total_attempts >= self._cfg.retry.max_attempts
+        extra_retries = await self._db(self._store.count_operator_retries, chunk.chunk_id)
+        effective_max = self._cfg.retry.max_attempts + extra_retries
+        is_final = total_attempts >= effective_max
         async with inflight_sem:
             poll_res = await self._poll_until_done(provider, chunk.remote_task_id)
             outcome = await self._settle_poll_outcome(
@@ -888,6 +893,7 @@ class JobScheduler:
                 job.method,
                 job.backend,
                 starting_attempt_idx=total_attempts + 1,
+                max_attempts_override=effective_max,
             )
 
     async def _poll_until_done(self, provider: OcrProvider, remote_task_id: str) -> PollResult:
@@ -1040,6 +1046,7 @@ class JobScheduler:
             attempts = await self._db(self._store.get_attempts, chunk.chunk_id)
             latest = attempts[-1] if attempts else None
             if cur is None or cur.status in (ChunkStatus.PENDING, ChunkStatus.FAILED_RETRYABLE):
+                self.get_circuit_breaker(provider.name).release_probe()
                 await self._db(
                     self._store.mark_chunk_prep_failed,
                     chunk.chunk_id,
@@ -1172,13 +1179,13 @@ class JobScheduler:
 
         chunks = await self._db(self._store.get_chunks, job_id)
         if not chunks:
+            await self._settle_cloud_budget_if_needed(job, [])
             await self._db(
                 self._store.update_job_status,
                 job_id,
                 JobStatus.FAILED,
                 error_detail="No chunks registered",
             )
-            await self._settle_cloud_budget_if_needed(job, [])
             return
 
         if any(c.status in ACTIVE_CHUNK_STATES for c in chunks):
@@ -1219,6 +1226,7 @@ class JobScheduler:
                     f"structural_passed={structural_ok}; delivery_passed={delivery_ok}"
                 )
 
+            await self._settle_cloud_budget_if_needed(job, chunks)
             committed_final = await self._db(
                 self._store.commit_job_finalized,
                 job_id,
@@ -1243,7 +1251,6 @@ class JobScheduler:
                 referenced_chunks,
                 raw_md.parent,
             )
-            await self._settle_cloud_budget_if_needed(job, chunks)
             return
 
         if len(canceled) == len(chunks):

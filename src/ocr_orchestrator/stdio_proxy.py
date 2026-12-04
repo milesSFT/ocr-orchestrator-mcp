@@ -112,7 +112,7 @@ async def run_stdio_bridge(
             line, oversized = await asyncio.to_thread(_readline_bounded, in_stream, max_line_bytes)
             if line is None:
                 break
-            if oversized:
+            if oversized or len(line.encode("utf-8")) > max_line_bytes:
                 out_stream.write(
                     _jsonrpc_error_line(None, -32600, "Request line exceeds max_line_bytes") + "\n"
                 )

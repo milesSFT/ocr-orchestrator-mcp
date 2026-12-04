@@ -359,6 +359,8 @@ async def test_admin_cli_lock_guard_generation_alignment_and_stdio_resilience(
         "{bad json\n"
         + ("x" * 200)
         + "\n"
+        + ("中" * 30)
+        + "\n"
         + json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})
         + "\n"
         + json.dumps({"jsonrpc": "2.0", "id": 100, "method": "tools/list"})
@@ -374,11 +376,12 @@ async def test_admin_cli_lock_guard_generation_alignment_and_stdio_resilience(
     )
     assert rc == 0
     frames = [json.loads(line) for line in out_stream.getvalue().splitlines() if line.strip()]
-    assert len(frames) == 4
+    assert len(frames) == 5
     assert frames[0]["error"]["code"] == -32700
     assert frames[1]["error"]["code"] == -32600
-    assert frames[2]["id"] == 99 and frames[2]["error"]["code"] == -32000
-    assert frames[3] == {"jsonrpc": "2.0", "id": 100, "result": {"ok": "中文完成"}}
+    assert frames[2]["error"]["code"] == -32600
+    assert frames[3]["id"] == 99 and frames[3]["error"]["code"] == -32000
+    assert frames[4] == {"jsonrpc": "2.0", "id": 100, "result": {"ok": "中文完成"}}
 
 
 @pytest.mark.asyncio

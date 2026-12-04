@@ -48,7 +48,10 @@ def _aud_matches(aud_claim: Any, expected: str | None) -> bool:
 def _parse_finite_timestamp(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    val = float(raw)
+    try:
+        val = float(raw)
+    except (OverflowError, ValueError):
+        return None
     return val if math.isfinite(val) else None
 
 

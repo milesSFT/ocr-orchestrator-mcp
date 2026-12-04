@@ -307,8 +307,8 @@ async def test_oauth2_adversarial_claims_hashed_bounded_cache_and_https_metadata
             hmac_secret_env="OAUTH_ADV_SECRET",
         )
     )
-    # NaN / non-numeric / bool exp and malformed nbf must return None (not crash 500 or pass)
-    for bad_exp in (float("nan"), "9999999999", True, []):
+    # NaN / non-numeric / bool / huge-int exp and malformed nbf return None (not crash 500)
+    for bad_exp in (float("nan"), "9999999999", True, [], 10**400):
         tok = _sign_hs256(
             {"sub": "alice", "iss": "https://idp.example.local", "aud": "ocr-api", "exp": bad_exp},
             secret,
