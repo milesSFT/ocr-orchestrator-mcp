@@ -11,8 +11,14 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ocr_orchestrator.config import PostprocessConfig
 from ocr_orchestrator.models import ChunkRecord, PageManifest, PageRecord, PageStatus
 from ocr_orchestrator.pipeline.pdf_utils import IO_BLOCK_BYTES, sha256_file_stream
+from ocr_orchestrator.pipeline.postprocess import (
+    POSTPROCESS_RULES_VERSION,
+    extract_header_footer_candidates,
+    run_postprocess,
+)
 
 IMAGE_LINK_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 KNOWN_TEXT_BLOCK_TYPES = frozenset(
@@ -506,6 +512,7 @@ def assemble_job_outputs(
     job_id: str,
     expected_pages: int,
     chunks: list[ChunkRecord],
+    postprocess_config: PostprocessConfig | None = None,
 ) -> tuple[Path, Path, Path]:
     """Assemble committed and missing/unverified chunks into immutable final outputs."""
     job_root = artifact_root / job_id
@@ -514,12 +521,36 @@ def assemble_job_outputs(
     tmp_dir = job_root / f".final_tmp_{version_tag}"
     final_dir = job_root / f"final_v{version_tag}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _assemble_into_tmp_dir(
+            tmp_dir=tmp_dir,
+            final_dir=final_dir,
+            job_id=job_id,
+            expected_pages=expected_pages,
+            chunks=chunks,
+            postprocess_config=postprocess_config,
+        )
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def _assemble_into_tmp_dir(
+    *,
+    tmp_dir: Path,
+    final_dir: Path,
+    job_id: str,
+    expected_pages: int,
+    chunks: list[ChunkRecord],
+    postprocess_config: PostprocessConfig | None,
+) -> tuple[Path, Path, Path]:
     final_images = tmp_dir / "images"
 
     raw_merged_md = tmp_dir / "raw_merged.md"
     raw_pages: list[PageRecord] = []
     warnings: list[str] = []
     delivery_errors: list[str] = []
+    committed_chunk_dirs: list[Path] = []
     committed_count = 0
     wrote_any_md = False
 
@@ -541,6 +572,7 @@ def assemble_job_outputs(
                 continue
 
             committed_count += 1
+            committed_chunk_dirs.append(chunk_dir)
             md_file = chunk_dir / "result.md"
             rec_file = chunk_dir / "page_records.json"
             rec_data = json.loads(rec_file.read_text(encoding="utf-8"))
@@ -601,6 +633,37 @@ def assemble_job_outputs(
         tmp_dir / "page_manifest.json", _canonical_json_bytes(manifest.model_dump(mode="json"))
     )
 
+    pp_cfg = postprocess_config or PostprocessConfig()
+    clean_md_path = tmp_dir / "clean.md"
+    report_json_path = tmp_dir / "postprocess_report.json"
+    clean_written = False
+    clean_broken_links = 0
+    if pp_cfg.enabled:
+        try:
+            hf_candidates = (
+                extract_header_footer_candidates(
+                    committed_chunk_dirs, min_repeats=pp_cfg.min_header_footer_repeats
+                )
+                if pp_cfg.strip_repeated_headers_footers
+                else set()
+            )
+            pp_report = run_postprocess(
+                raw_md_path=raw_merged_md,
+                out_clean_md=clean_md_path,
+                out_report_json=report_json_path,
+                config=pp_cfg,
+                header_footer_candidates=hf_candidates,
+            )
+            warnings.extend(pp_report.get("warnings", []))
+            clean_broken_links = _count_broken_image_links(clean_md_path, final_images)
+            if clean_broken_links > 0:
+                delivery_errors.append(
+                    f"clean.md contains {clean_broken_links} broken image link(s)."
+                )
+            clean_written = True
+        except Exception as exc:
+            delivery_errors.append(f"Post-processing error: {exc}")
+
     counts = manifest.summary_counts()
     broken_links = _count_broken_image_links(raw_merged_md, final_images)
     structural_passed = (
@@ -613,8 +676,28 @@ def assemble_job_outputs(
         committed_count == len(chunks)
         and len(delivery_errors) == 0
         and broken_links == 0
+        and clean_broken_links == 0
         and raw_merged_md.is_file()
     )
+
+    delivery_integrity: dict[str, Any] = {
+        "passed": delivery_passed,
+        "raw_merged_md": str(final_dir / "raw_merged.md"),
+        "raw_merged_bytes": raw_merged_md.stat().st_size,
+        "raw_merged_sha256": sha256_file_stream(raw_merged_md),
+        "page_manifest_json": str(final_dir / "page_manifest.json"),
+        "committed_chunks": committed_count,
+        "total_chunks": len(chunks),
+        "broken_image_links": broken_links,
+        "delivery_errors": delivery_errors,
+        "postprocess_enabled": pp_cfg.enabled,
+    }
+    if clean_written:
+        delivery_integrity["clean_md"] = str(final_dir / "clean.md")
+        delivery_integrity["clean_md_bytes"] = clean_md_path.stat().st_size
+        delivery_integrity["clean_md_sha256"] = sha256_file_stream(clean_md_path)
+        delivery_integrity["postprocess_version"] = POSTPROCESS_RULES_VERSION
+        delivery_integrity["postprocess_report_json"] = str(final_dir / "postprocess_report.json")
 
     qa_summary = {
         "job_id": job_id,
@@ -628,19 +711,9 @@ def assemble_job_outputs(
         },
         "content_quality": {
             "status": "unknown_no_ground_truth",
-            "note": "Phase 1 does not fabricate OCR accuracy metrics without ground truth.",
+            "note": "Control plane does not fabricate OCR accuracy metrics without ground truth.",
         },
-        "delivery_integrity": {
-            "passed": delivery_passed,
-            "raw_merged_md": str(final_dir / "raw_merged.md"),
-            "raw_merged_bytes": raw_merged_md.stat().st_size,
-            "raw_merged_sha256": sha256_file_stream(raw_merged_md),
-            "page_manifest_json": str(final_dir / "page_manifest.json"),
-            "committed_chunks": committed_count,
-            "total_chunks": len(chunks),
-            "broken_image_links": broken_links,
-            "delivery_errors": delivery_errors,
-        },
+        "delivery_integrity": delivery_integrity,
         "overall_deliverable": bool(structural_passed and delivery_passed),
     }
     _write_bytes_fsync(tmp_dir / "qa_summary.json", _canonical_json_bytes(qa_summary))
@@ -650,6 +723,139 @@ def assemble_job_outputs(
         final_dir / "raw_merged.md",
         final_dir / "page_manifest.json",
         final_dir / "qa_summary.json",
+    )
+
+
+def reprocess_final_dir(
+    *,
+    artifact_root: Path,
+    job_id: str,
+    old_final_dir: Path,
+    chunk_dirs: list[Path],
+    postprocess_config: PostprocessConfig,
+) -> tuple[Path, Path, Path | None, Path, Path, bool]:
+    """Deterministically rebuild `clean.md` into a new immutable `final_v<tag>` snapshot."""
+    raw_src = old_final_dir / "raw_merged.md"
+    manifest_src = old_final_dir / "page_manifest.json"
+    if not raw_src.is_file() or not manifest_src.is_file():
+        raise FileNotFoundError(
+            f"Immutable source outputs missing in '{old_final_dir}'."
+        )
+
+    job_root = artifact_root / job_id
+    version_tag = uuid.uuid4().hex[:8]
+    tmp_dir = job_root / f".final_tmp_{version_tag}"
+    final_dir = job_root / f"final_v{version_tag}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _reprocess_into_tmp_dir(
+            tmp_dir=tmp_dir,
+            final_dir=final_dir,
+            old_final_dir=old_final_dir,
+            raw_src=raw_src,
+            manifest_src=manifest_src,
+            chunk_dirs=chunk_dirs,
+            postprocess_config=postprocess_config,
+        )
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def _reprocess_into_tmp_dir(
+    *,
+    tmp_dir: Path,
+    final_dir: Path,
+    old_final_dir: Path,
+    raw_src: Path,
+    manifest_src: Path,
+    chunk_dirs: list[Path],
+    postprocess_config: PostprocessConfig,
+) -> tuple[Path, Path, Path | None, Path, Path, bool]:
+    raw_dest = tmp_dir / "raw_merged.md"
+    manifest_dest = tmp_dir / "page_manifest.json"
+    shutil.copy2(raw_src, raw_dest)
+    shutil.copy2(manifest_src, manifest_dest)
+    images_src = old_final_dir / "images"
+    final_images = tmp_dir / "images"
+    if images_src.is_dir():
+        shutil.copytree(images_src, final_images)
+
+    old_qa_path = old_final_dir / "qa_summary.json"
+    qa_data: dict[str, Any] = (
+        json.loads(old_qa_path.read_text(encoding="utf-8"))
+        if old_qa_path.is_file()
+        else {}
+    )
+    delivery = dict(qa_data.get("delivery_integrity", {}))
+    delivery_errors = [
+        err
+        for err in delivery.get("delivery_errors", [])
+        if not str(err).startswith("clean.md ") and not str(err).startswith("Post-processing ")
+    ]
+
+    clean_dest = tmp_dir / "clean.md"
+    report_dest = tmp_dir / "postprocess_report.json"
+    clean_final: Path | None = None
+    clean_broken = 0
+    if postprocess_config.enabled:
+        hf_candidates = (
+            extract_header_footer_candidates(
+                chunk_dirs, min_repeats=postprocess_config.min_header_footer_repeats
+            )
+            if postprocess_config.strip_repeated_headers_footers
+            else set()
+        )
+        run_postprocess(
+            raw_md_path=raw_dest,
+            out_clean_md=clean_dest,
+            out_report_json=report_dest,
+            config=postprocess_config,
+            header_footer_candidates=hf_candidates,
+        )
+        clean_broken = _count_broken_image_links(clean_dest, final_images)
+        if clean_broken > 0:
+            delivery_errors.append(f"clean.md contains {clean_broken} broken image link(s).")
+        delivery["clean_md"] = str(final_dir / "clean.md")
+        delivery["clean_md_bytes"] = clean_dest.stat().st_size
+        delivery["clean_md_sha256"] = sha256_file_stream(clean_dest)
+        delivery["postprocess_version"] = POSTPROCESS_RULES_VERSION
+        delivery["postprocess_report_json"] = str(final_dir / "postprocess_report.json")
+        clean_final = final_dir / "clean.md"
+    else:
+        for obsolete in (
+            "clean_md",
+            "clean_md_bytes",
+            "clean_md_sha256",
+            "postprocess_report_json",
+        ):
+            delivery.pop(obsolete, None)
+
+    broken_raw = _count_broken_image_links(raw_dest, final_images)
+    delivery_passed = (
+        len(delivery_errors) == 0
+        and broken_raw == 0
+        and clean_broken == 0
+        and int(delivery.get("committed_chunks", 0)) == int(delivery.get("total_chunks", 0))
+    )
+    delivery["passed"] = delivery_passed
+    delivery["raw_merged_md"] = str(final_dir / "raw_merged.md")
+    delivery["page_manifest_json"] = str(final_dir / "page_manifest.json")
+    delivery["delivery_errors"] = delivery_errors
+    delivery["postprocess_enabled"] = postprocess_config.enabled
+    qa_data["delivery_integrity"] = delivery
+    structural_ok = bool(qa_data.get("structural_integrity", {}).get("passed", False))
+    qa_data["overall_deliverable"] = bool(structural_ok and delivery_passed)
+    _write_bytes_fsync(tmp_dir / "qa_summary.json", _canonical_json_bytes(qa_data))
+
+    os.replace(tmp_dir, final_dir)
+    return (
+        final_dir,
+        final_dir / "raw_merged.md",
+        clean_final,
+        final_dir / "page_manifest.json",
+        final_dir / "qa_summary.json",
+        delivery_passed,
     )
 
 

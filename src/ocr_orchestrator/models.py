@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -124,6 +124,7 @@ class JobRecord(BaseModel):
     snapshot_path: str | None = None
     result_dir: str | None = None
     result_md_path: str | None = None
+    clean_md_path: str | None = None
     page_manifest_path: str | None = None
     qa_summary_path: str | None = None
     structural_passed: bool | None = None
@@ -235,6 +236,7 @@ class JobStatusResponse(BaseModel):
     structural_passed: bool | None = None
     delivery_passed: bool | None = None
     result_md_path: str | None = None
+    clean_md_path: str | None = None
     page_manifest_path: str | None = None
     error_detail: str | None = None
     qa_summary: dict[str, Any] | None = None
@@ -245,12 +247,37 @@ class ReadResultResponse(BaseModel):
 
     job_id: str
     status: str
+    served_variant: Literal["raw", "clean"] = "raw"
     offset: int
     next_offset: int
     total_bytes: int
     eof: bool
     content: str
     page_manifest_summary: dict[str, Any] | None = None
+
+
+class RenderedQaPage(BaseModel):
+    """Metadata and immutable path for one visually rendered snapshot page."""
+
+    page_number: int
+    png_path: str
+    sha256: str
+    width: int
+    height: int
+    effective_dpi: int
+    size_bytes: int
+    manifest_status: str
+    char_count: int | None = None
+
+
+class RenderQaPagesResponse(BaseModel):
+    """Structured response for `ocr_render_qa_pages`."""
+
+    job_id: str
+    canonical_job_id: str | None = None
+    requested_dpi: int
+    auto_selected: bool
+    pages: list[RenderedQaPage] = Field(default_factory=list)
 
 
 class CancelJobResponse(BaseModel):

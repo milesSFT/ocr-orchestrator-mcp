@@ -1,0 +1,8 @@
+{
+  "header_footer_candidates": [],
+  "protected_fragments": [
+    "| A | 10 |\n| B | 20 |",
+    "| 独立甲 | 列二 |",
+    "| 独立乙 | 列二 |"
+  ]
+}

@@ -8,7 +8,9 @@ __pycache__/
 *.db-wal
 *.db-shm
 providers.yaml
-data/
+data/*
+!data/golden/
+!data/golden/**
 artifacts/
 staging/
 .env

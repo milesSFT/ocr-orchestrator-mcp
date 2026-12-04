@@ -1,6 +1,6 @@
-"""Black-box OCR provider abstractions and implementations."""
+"""Black-box OCR provider adapters."""
 
-from .base import (
+from ocr_orchestrator.providers.base import (
     CancelResult,
     ChunkOutput,
     OcrProvider,
@@ -10,17 +10,20 @@ from .base import (
     ProviderSubmissionUnknownError,
     SubmitResult,
 )
-from .mineru_cloud import MineruCloudProvider
-from .mineru_tianshu import MineruTianshuProvider
-from .mock import MockProvider
+from ocr_orchestrator.providers.mineru_cloud import MineruCloudProvider
+from ocr_orchestrator.providers.mineru_tianshu import MineruTianshuProvider
+from ocr_orchestrator.providers.mock import MockFaultScript, MockProvider
+from ocr_orchestrator.providers.openai_vlm import OpenAiVlmProvider
 
 __all__ = [
     "CancelResult",
     "ChunkOutput",
     "MineruCloudProvider",
     "MineruTianshuProvider",
+    "MockFaultScript",
     "MockProvider",
     "OcrProvider",
+    "OpenAiVlmProvider",
     "PollResult",
     "ProbeResult",
     "ProviderDefiniteError",

@@ -209,7 +209,7 @@ async def test_stdio_proxy_forwards_lines_to_stateless_http_mcp(
             json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()
         ]
         assert len(out_lines) == 2
-        assert len(out_lines[0]["result"]["tools"]) == 7
+        assert len(out_lines[0]["result"]["tools"]) == 8
         assert out_lines[1]["result"]["structuredContent"]["default_engine"] == "mock"
     finally:
         server.should_exit = True

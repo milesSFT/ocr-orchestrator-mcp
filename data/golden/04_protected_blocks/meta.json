@@ -1,0 +1,10 @@
+{
+  "header_footer_candidates": [],
+  "protected_fragments": [
+    "$50 与 $100",
+    "$x_1 + x_2$",
+    "return \"第 2 页\"  ",
+    "\\sum_{i=1}^{n} x_i = 1",
+    "![fig](images/c0000_fig1.png)"
+  ]
+}

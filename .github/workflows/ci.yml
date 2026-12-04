@@ -20,6 +20,10 @@ jobs:
           enable-cache: true
       - name: Install locked dependencies
         run: uv sync --locked
+      - name: Dependency license compliance gate
+        run: uv run python scripts/audit_licenses.py
+      - name: Golden corpus post-processing regression gate
+        run: uv run python scripts/eval_golden_corpus.py --check
       - name: Lint with ruff
         run: uv run ruff check .
       - name: Run unit tests

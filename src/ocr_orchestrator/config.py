@@ -107,6 +107,27 @@ class BudgetConfig(BaseModel):
     per_job_cloud_cost_usd_limit: float = Field(default=2.0, ge=0.0)
 
 
+class PostprocessConfig(BaseModel):
+    """Deterministic versioned Chinese Markdown post-processing rules."""
+
+    enabled: bool = True
+    normalize_whitespace: bool = True
+    strip_repeated_headers_footers: bool = True
+    min_header_footer_repeats: int = Field(default=3, ge=2)
+    merge_broken_zh_paragraphs: bool = True
+    merge_split_tables: bool = True
+
+
+class QaRenderConfig(BaseModel):
+    """Bounds guarding on-demand snapshot PNG visual QA rendering."""
+
+    default_dpi: int = Field(default=200, ge=72, le=300)
+    max_pages_per_call: int = Field(default=5, ge=1, le=20)
+    max_image_pixels: int = Field(default=25_000_000, ge=100_000)
+    max_png_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    max_cached_qa_pages: int = Field(default=50, ge=1)
+
+
 class ProviderConfig(BaseModel):
     """Configuration for an external black-box OCR backend."""
 
@@ -143,6 +164,12 @@ class ProviderConfig(BaseModel):
     )
     max_zip_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
     max_zip_uncompressed_bytes: int = Field(default=300 * 1024 * 1024, ge=1024)
+    model: str | None = None
+    vlm_render_dpi: int = Field(default=150, ge=72, le=300)
+    vlm_max_tokens: int = Field(default=4096, ge=64)
+    vlm_page_concurrency: int = Field(default=2, ge=1, le=8)
+    vlm_max_image_pixels: int = Field(default=4_000_000, ge=100_000)
+    max_vlm_response_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
 
     @model_validator(mode="after")
     def _validate_provider_egress(self) -> ProviderConfig:
@@ -157,6 +184,25 @@ class ProviderConfig(BaseModel):
                     raise ValueError(
                         "Provider kind 'mineru_cloud_v4' requires an https:// base_url."
                     )
+        if self.kind == "openai_vlm":
+            if self.egress_class not in ("local", "cloud"):
+                raise ValueError(
+                    "Provider kind 'openai_vlm' requires egress_class 'local' or 'cloud'."
+                )
+            if not self.base_url or not self.base_url.strip():
+                raise ValueError("Provider kind 'openai_vlm' requires non-empty base_url.")
+            if not self.model or not self.model.strip():
+                raise ValueError("Provider kind 'openai_vlm' requires non-empty model.")
+            parsed = urlparse(self.base_url.strip())
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                raise ValueError("Provider kind 'openai_vlm' requires valid http(s) base_url.")
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("Provider kind 'openai_vlm' forbids embedded URL credentials.")
+            if self.egress_class == "cloud":
+                if parsed.scheme.lower() != "https":
+                    raise ValueError("Cloud 'openai_vlm' requires an https:// base_url.")
+                if not self.api_key_env or not self.api_key_env.strip():
+                    raise ValueError("Cloud 'openai_vlm' requires api_key_env.")
         return self
 
 
@@ -168,6 +214,8 @@ class OrchestratorConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     retry: RetryConfig = Field(default_factory=RetryConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
+    qa_render: QaRenderConfig = Field(default_factory=QaRenderConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")

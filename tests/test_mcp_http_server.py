@@ -15,13 +15,20 @@ import uvicorn
 from ocr_orchestrator.config import (
     OrchestratorConfig,
     ProviderConfig,
+    QaRenderConfig,
     SecurityConfig,
     ServerConfig,
     StorageConfig,
 )
 from ocr_orchestrator.pipeline.scheduler import JobScheduler
 from ocr_orchestrator.providers.mock import MockProvider
-from ocr_orchestrator.server import SKILL_FILE_PATH, SKILL_RESOURCE_URI, create_asgi_app
+from ocr_orchestrator.server import (
+    POSTPROCESS_RULES_URI,
+    QA_RUNBOOK_URI,
+    SKILL_FILE_PATH,
+    SKILL_RESOURCE_URI,
+    create_asgi_app,
+)
 
 
 def _find_free_port() -> int:
@@ -57,6 +64,7 @@ def _make_http_config(
             artifact_root=tmp_path / "artifacts",
             staging_root=tmp_path / "staging",
         ),
+        qa_render=QaRenderConfig(default_dpi=150),
         providers={"mock": ProviderConfig(kind="mock", concurrency_slots=2, poll_interval_s=0.01)},
     )
 
@@ -169,7 +177,7 @@ async def test_real_wire_stateless_http_mcp_schemas_skill_and_principal_isolatio
             assert "mcp-session-id" not in tools_resp.headers
             assert "application/json" in tools_resp.headers["content-type"]
             tools = tools_resp.json()["result"]["tools"]
-            assert len(tools) == 7
+            assert len(tools) == 8
             assert all("outputSchema" in t for t in tools)
 
             # 2. Skill over MCP resource matches canonical SKILL.md
@@ -181,6 +189,8 @@ async def test_real_wire_stateless_http_mcp_schemas_skill_and_principal_isolatio
             assert res_list.status_code == 200
             uris = [r["uri"] for r in res_list.json()["result"]["resources"]]
             assert SKILL_RESOURCE_URI in uris
+            assert POSTPROCESS_RULES_URI in uris
+            assert QA_RUNBOOK_URI in uris
 
             res_read = await client.post(
                 "/mcp",
@@ -195,6 +205,19 @@ async def test_real_wire_stateless_http_mcp_schemas_skill_and_principal_isolatio
             assert res_read.status_code == 200
             skill_text = res_read.json()["result"]["contents"][0]["text"]
             assert skill_text == SKILL_FILE_PATH.read_text(encoding="utf-8")
+
+            pp_read = await client.post(
+                "/mcp",
+                headers=_headers("alice-secret-token"),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "resources/read",
+                    "params": {"uri": POSTPROCESS_RULES_URI},
+                },
+            )
+            assert pp_read.status_code == 200
+            assert "POSTPROCESS_RULES_VERSION" in pp_read.json()["result"]["contents"][0]["text"]
 
             # 3. Alice submits job over stateless HTTP and polls via job_id handle
             sub_resp = await client.post(
@@ -238,6 +261,43 @@ async def test_real_wire_stateless_http_mcp_schemas_skill_and_principal_isolatio
             assert st_struct["status"] == "completed"
             assert st_struct["structural_passed"] is True
             assert st_struct["delivery_passed"] is True
+            assert st_struct["clean_md_path"] is not None
+
+            # 3b. Read variant="clean" and render QA pages without dpi (honors default_dpi=150)
+            read_clean = await client.post(
+                "/mcp",
+                headers=_headers("alice-secret-token"),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 61,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ocr_read_result",
+                        "arguments": {"job_id": alice_job_id, "variant": "clean"},
+                    },
+                },
+            )
+            assert read_clean.status_code == 200
+            assert read_clean.json()["result"]["structuredContent"]["served_variant"] == "clean"
+
+            qa_resp = await client.post(
+                "/mcp",
+                headers=_headers("alice-secret-token"),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 62,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ocr_render_qa_pages",
+                        "arguments": {"job_id": alice_job_id},
+                    },
+                },
+            )
+            assert qa_resp.status_code == 200
+            qa_sc = qa_resp.json()["result"]["structuredContent"]
+            assert qa_sc["requested_dpi"] == 150
+            assert len(qa_sc["pages"]) >= 1
+            assert Path(qa_sc["pages"][0]["png_path"]).is_file()
 
             # 4. Bob MUST receive MCP isError=True when querying Alice's job over stateless HTTP
             bob_resp = await client.post(

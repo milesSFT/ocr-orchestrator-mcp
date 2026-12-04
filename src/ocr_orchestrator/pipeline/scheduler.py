@@ -13,11 +13,13 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from ocr_orchestrator.config import (
+    FILE_ATTRIBUTE_REPARSE_POINT,
     OrchestratorConfig,
     PathAccessDeniedError,
+    PostprocessConfig,
     is_cloud_allowed,
     open_allowed_input_file,
 )
@@ -45,6 +47,10 @@ from ocr_orchestrator.pipeline.pdf_utils import (
     sha256_file_stream,
     snapshot_open_file_and_hash,
     split_pdf_lossless,
+)
+from ocr_orchestrator.pipeline.qa_render import (
+    render_pdf_pages_to_png,
+    select_qa_pages_from_manifest,
 )
 from ocr_orchestrator.pipeline.routing import CircuitBreaker
 from ocr_orchestrator.providers.base import (
@@ -111,12 +117,14 @@ def _assemble_job_outputs_sync(
     job_id: str,
     expected_pages: int,
     chunks: list[ChunkRecord],
+    postprocess_config: PostprocessConfig,
 ) -> tuple[Path, Path, Path]:
     return assemble_job_outputs(
         artifact_root=artifact_root,
         job_id=job_id,
         expected_pages=expected_pages,
         chunks=chunks,
+        postprocess_config=postprocess_config,
     )
 
 
@@ -145,6 +153,9 @@ class JobScheduler:
         )
         self._db_executor: ThreadPoolExecutor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="ocr-db"
+        )
+        self._render_executor: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ocr-qa-render"
         )
         self._lock_fh: BinaryIO | None = None
         self._started = False
@@ -306,6 +317,7 @@ class JobScheduler:
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
+        self._render_executor.shutdown(wait=True, cancel_futures=False)
         self._db_executor.shutdown(wait=True, cancel_futures=False)
         self._release_instance_lock()
         self._started = False
@@ -483,7 +495,7 @@ class JobScheduler:
             image_digest = prov_cfg.image_digest if prov_cfg else None
             target_id = getattr(provider, "target_identity", provider.name)
 
-            params = {
+            params: dict[str, Any] = {
                 "engine": provider.name,
                 "provider_target": target_id,
                 "backend": backend_name,
@@ -492,6 +504,8 @@ class JobScheduler:
                 "allow_cloud": effective_cloud,
                 "image_digest": image_digest,
             }
+            if prov_cfg and prov_cfg.kind == "openai_vlm":
+                params["vlm_render_dpi"] = prov_cfg.vlm_render_dpi
             params_hash = compute_params_hash(params)
             job, created = await self._db(
                 self._store.create_accepted_job,
@@ -710,6 +724,7 @@ class JobScheduler:
             expected_pages = job.expected_pages or max((c.page_end for c in chunks), default=0)
             await self._finalize_job(job.job_id, expected_pages, allow_already_verifying=True)
         except asyncio.CancelledError:
+            self.get_circuit_breaker(provider.name).release_probe()
             raise
         except Exception as exc:
             with contextlib.suppress(Exception):
@@ -883,6 +898,10 @@ class JobScheduler:
                 generation=latest.generation,
                 poll_res=poll_res,
                 is_final_attempt=is_final,
+                provider_name=provider.name,
+                defer_breaker_to_poll=bool(
+                    getattr(provider, "defer_breaker_success_to_poll", False)
+                ),
             )
         if outcome == "retry" and chunk.chunk_input_path and Path(chunk.chunk_input_path).is_file():
             await self._process_chunk_safe(
@@ -930,9 +949,13 @@ class JobScheduler:
         generation: int,
         poll_res: PollResult,
         is_final_attempt: bool,
+        provider_name: str | None = None,
+        defer_breaker_to_poll: bool = False,
     ) -> str:
         """Persist poll result with strict separation of remote_failed vs observation failure."""
         if poll_res.state == "completed" and poll_res.output is not None:
+            if provider_name and defer_breaker_to_poll:
+                self.get_circuit_breaker(provider_name).record_success()
             stage_dir, art_sha = await asyncio.to_thread(
                 stage_chunk_artifact,
                 artifact_root=self._cfg.storage.artifact_root,
@@ -986,6 +1009,8 @@ class JobScheduler:
             return "committed" if committed else "stale"
 
         if poll_res.state == "remote_canceled":
+            if provider_name and defer_breaker_to_poll:
+                self.get_circuit_breaker(provider_name).release_probe()
             await self._db(
                 self._store.mark_chunk_remote_canceled,
                 attempt_id=attempt_id,
@@ -996,6 +1021,8 @@ class JobScheduler:
             return "settled"
 
         if poll_res.state in ("observation_unavailable", "local_deadline"):
+            if provider_name and defer_breaker_to_poll:
+                self.get_circuit_breaker(provider_name).record_failure()
             await self._db(
                 self._store.mark_chunk_needs_decision,
                 attempt_id=attempt_id,
@@ -1005,6 +1032,8 @@ class JobScheduler:
             )
             return "settled"
 
+        if provider_name and defer_breaker_to_poll:
+            self.get_circuit_breaker(provider_name).record_failure()
         await self._db(
             self._store.mark_chunk_failed,
             attempt_id=attempt_id,
@@ -1039,6 +1068,7 @@ class JobScheduler:
                 max_attempts_override=max_attempts_override,
             )
         except asyncio.CancelledError:
+            self.get_circuit_breaker(provider.name).release_probe()
             raise
         except Exception as exc:
             chunks = await self._db(self._store.get_chunks, job_id)
@@ -1064,6 +1094,8 @@ class JobScheduler:
                 cur.status in (ChunkStatus.RUNNING_REMOTE, ChunkStatus.STAGING)
                 and latest is not None
             ):
+                if getattr(provider, "defer_breaker_success_to_poll", False):
+                    self.get_circuit_breaker(provider.name).release_probe()
                 await self._db(
                     self._store.mark_chunk_needs_decision,
                     attempt_id=latest.attempt_id,
@@ -1107,11 +1139,13 @@ class JobScheduler:
                     if attempt is None:
                         self.get_circuit_breaker(provider.name).release_probe()
                         return
+                    defer_breaker = bool(getattr(provider, "defer_breaker_success_to_poll", False))
                     try:
                         sub = await provider.submit_chunk(
                             chunk_pdf_path, backend=backend, method=method
                         )
-                        self.get_circuit_breaker(provider.name).record_success()
+                        if not defer_breaker:
+                            self.get_circuit_breaker(provider.name).record_success()
                     except ProviderSubmissionUnknownError as exc:
                         self.get_circuit_breaker(provider.name).record_failure()
                         await self._db(
@@ -1149,6 +1183,8 @@ class JobScheduler:
                         remote_task_id=sub.remote_task_id,
                     )
                     if not accepted:
+                        if defer_breaker:
+                            self.get_circuit_breaker(provider.name).release_probe()
                         return
                     poll_res = await self._poll_until_done(provider, sub.remote_task_id)
                     outcome = await self._settle_poll_outcome(
@@ -1158,6 +1194,8 @@ class JobScheduler:
                         generation=attempt.generation,
                         poll_res=poll_res,
                         is_final_attempt=(attempt_idx >= max_attempts),
+                        provider_name=provider.name,
+                        defer_breaker_to_poll=defer_breaker,
                     )
                     if outcome != "retry":
                         return
@@ -1207,6 +1245,7 @@ class JobScheduler:
                 job_id,
                 expected_pages,
                 chunks,
+                self._cfg.postprocess,
             )
             qa_data = json.loads(qa_json.read_text(encoding="utf-8"))
             structural_ok = bool(qa_data["structural_integrity"]["passed"])
@@ -1227,12 +1266,14 @@ class JobScheduler:
                 )
 
             await self._settle_cloud_budget_if_needed(job, chunks)
+            clean_candidate = raw_md.parent / "clean.md"
             committed_final = await self._db(
                 self._store.commit_job_finalized,
                 job_id,
                 final_status,
                 result_dir=str(raw_md.parent),
                 result_md_path=str(raw_md),
+                clean_md_path=str(clean_candidate) if clean_candidate.is_file() else None,
                 page_manifest_path=str(manifest_json),
                 qa_summary_path=str(qa_json),
                 structural_passed=structural_ok,
@@ -1405,6 +1446,7 @@ class JobScheduler:
             "structural_passed": job.structural_passed,
             "delivery_passed": job.delivery_passed,
             "result_md_path": job.result_md_path,
+            "clean_md_path": job.clean_md_path,
             "page_manifest_path": job.page_manifest_path,
             "error_detail": job.error_detail,
             "qa_summary": qa_summary,
@@ -1417,8 +1459,11 @@ class JobScheduler:
         job_id: str,
         offset: int = 0,
         limit: int = DEFAULT_READ_LIMIT_BYTES,
+        variant: Literal["raw", "clean"] = "raw",
     ) -> dict[str, Any]:
         """Read a UTF-8 boundary-safe bounded slice using `seek(offset)`."""
+        if variant not in ("raw", "clean"):
+            raise ValueError(f"Unsupported result variant '{variant}'; expected 'raw' or 'clean'.")
         if offset < 0:
             raise ValueError("offset must be >= 0")
         if limit < MIN_UTF8_READ_LIMIT_BYTES:
@@ -1428,10 +1473,25 @@ class JobScheduler:
         job, _ = self._store.resolve_job(job_id, auth_scope=auth_scope)
         if job is None:
             raise KeyError(f"Job '{job_id}' not found in current auth_scope.")
-        if not job.result_md_path or not Path(job.result_md_path).is_file():
-            raise FileNotFoundError(f"Result markdown is not available for job '{job_id}'.")
 
-        md_path = Path(job.result_md_path)
+        served_variant: Literal["raw", "clean"] = "raw"
+        md_path: Path | None = None
+        if variant == "clean":
+            clean_candidate = (
+                Path(job.clean_md_path)
+                if job.clean_md_path
+                else (Path(job.result_dir) / "clean.md" if job.result_dir else None)
+            )
+            if clean_candidate is not None and clean_candidate.is_file():
+                md_path = clean_candidate
+                served_variant = "clean"
+
+        if md_path is None:
+            if not job.result_md_path or not Path(job.result_md_path).is_file():
+                raise FileNotFoundError(f"Result markdown is not available for job '{job_id}'.")
+            md_path = Path(job.result_md_path)
+            served_variant = "raw"
+
         with md_path.open("rb") as fh:
             total_bytes = os.fstat(fh.fileno()).st_size
             if offset > total_bytes:
@@ -1464,12 +1524,124 @@ class JobScheduler:
         return {
             "job_id": job.job_id,
             "status": job.status.value,
+            "served_variant": served_variant,
             "offset": offset,
             "next_offset": next_offset,
             "total_bytes": total_bytes,
             "eof": next_offset >= total_bytes,
             "content": content,
             "page_manifest_summary": manifest_summary,
+        }
+
+    async def render_qa_pages(
+        self,
+        *,
+        auth_scope: str,
+        job_id: str,
+        pages: list[int] | None = None,
+        dpi: int | None = None,
+    ) -> dict[str, Any]:
+        """Render selected or auto-sampled snapshot pages to bounded PNGs for visual QA."""
+        job, _is_alias = await self._db(
+            self._store.resolve_job, job_id, auth_scope=auth_scope
+        )
+        if job is None:
+            raise KeyError(f"Job '{job_id}' not found in current auth_scope.")
+        if job.status in (JobStatus.ACCEPTED, JobStatus.SNAPSHOTING) or not job.snapshot_path:
+            raise RuntimeError(
+                f"Snapshot PDF is not ready yet for job '{job.job_id}' (status={job.status.value})."
+            )
+
+        requested_dpi = self._cfg.qa_render.default_dpi if dpi is None else dpi
+        if requested_dpi < 72 or requested_dpi > 300:
+            raise ValueError("dpi must be within [72, 300].")
+
+        expected_input_dir = (
+            self._cfg.storage.artifact_root / job.job_id / "input"
+        ).resolve(strict=False)
+        raw_snap = Path(job.snapshot_path)
+        if raw_snap.is_symlink():
+            raise PathAccessDeniedError("Refusing symlink snapshot path.")
+        if sys.platform == "win32" and raw_snap.exists():
+            attrs = os.lstat(raw_snap).st_file_attributes
+            if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PathAccessDeniedError("Refusing reparse-point snapshot path.")
+        resolved_snap = raw_snap.resolve(strict=True)
+        if not resolved_snap.is_relative_to(expected_input_dir) or not resolved_snap.is_file():
+            raise PathAccessDeniedError(
+                f"Snapshot path '{resolved_snap}' escapes canonical input directory."
+            )
+
+        expected_pages = job.expected_pages
+        if expected_pages is None:
+            pdf_summary = await asyncio.to_thread(
+                inspect_pdf, resolved_snap, max_pages=self._cfg.security.max_pages_per_job
+            )
+            expected_pages = pdf_summary.page_count
+
+        manifest_path = (
+            Path(job.page_manifest_path)
+            if job.page_manifest_path
+            else (Path(job.result_dir) / "page_manifest.json" if job.result_dir else None)
+        )
+        auto_selected = pages is None
+        if pages is None:
+            selected_pages = await asyncio.to_thread(
+                select_qa_pages_from_manifest,
+                manifest_path,
+                expected_pages=expected_pages,
+                max_pages=self._cfg.qa_render.max_pages_per_call,
+            )
+        else:
+            if not pages:
+                raise ValueError("pages list must be non-empty when explicitly provided.")
+            unique_pages = sorted(set(pages))
+            if len(unique_pages) > self._cfg.qa_render.max_pages_per_call:
+                raise ValueError(
+                    f"Too many pages requested ({len(unique_pages)} > "
+                    f"{self._cfg.qa_render.max_pages_per_call})."
+                )
+            for pg in unique_pages:
+                if pg < 1 or pg > expected_pages:
+                    raise ValueError(f"Page number {pg} out of bounds [1, {expected_pages}].")
+            selected_pages = unique_pages
+
+        qa_dir = self._cfg.storage.artifact_root / job.job_id / "qa_pages"
+        loop = asyncio.get_running_loop()
+        rendered_entries = await loop.run_in_executor(
+            self._render_executor,
+            lambda: render_pdf_pages_to_png(
+                snapshot_path=resolved_snap,
+                output_dir=qa_dir,
+                pages=selected_pages,
+                requested_dpi=requested_dpi,
+                max_image_pixels=self._cfg.qa_render.max_image_pixels,
+                max_png_bytes=self._cfg.qa_render.max_png_bytes,
+                max_cached_qa_pages=self._cfg.qa_render.max_cached_qa_pages,
+            ),
+        )
+
+        page_meta: dict[int, tuple[str, int | None]] = {}
+        if manifest_path is not None and manifest_path.is_file():
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for pitem in mdata.get("pages", []):
+                if isinstance(pitem, dict) and isinstance(pitem.get("global_page_index"), int):
+                    page_meta[int(pitem["global_page_index"])] = (
+                        str(pitem.get("status") or "untracked"),
+                        pitem.get("char_count"),
+                    )
+
+        for entry in rendered_entries:
+            status, chars = page_meta.get(int(entry["page_number"]), ("untracked", None))
+            entry["manifest_status"] = status
+            entry["char_count"] = chars
+
+        return {
+            "job_id": job_id,
+            "canonical_job_id": job.job_id if _is_alias else None,
+            "requested_dpi": requested_dpi,
+            "auto_selected": auto_selected,
+            "pages": rendered_entries,
         }
 
     async def cancel_job(self, *, auth_scope: str, job_id: str) -> dict[str, Any]:

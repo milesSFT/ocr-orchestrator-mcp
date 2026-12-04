@@ -11,7 +11,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import uvicorn
@@ -32,19 +32,26 @@ from ocr_orchestrator.models import (
     ListJobsResponse,
     ProbeBackendsResponse,
     ReadResultResponse,
+    RenderQaPagesResponse,
     SubmitJobResponse,
 )
 from ocr_orchestrator.pipeline.scheduler import DEFAULT_READ_LIMIT_BYTES, JobScheduler
-from ocr_orchestrator.providers import MineruCloudProvider, MineruTianshuProvider, MockProvider
+from ocr_orchestrator.providers import (
+    MineruCloudProvider,
+    MineruTianshuProvider,
+    MockProvider,
+    OpenAiVlmProvider,
+)
 
 _AUTH_SCOPE_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "ocr_auth_scope", default=None
 )
 SINGLETON_HEADERS = frozenset({"host", "origin", "authorization", "content-length"})
 SKILL_RESOURCE_URI = "skill://ocr-orchestrator/SKILL.md"
-SKILL_FILE_PATH = (
-    Path(__file__).resolve().parents[2] / "skills" / "ocr-orchestrator" / "SKILL.md"
-)
+POSTPROCESS_RULES_URI = "skill://ocr-orchestrator/references/postprocess-rules.md"
+QA_RUNBOOK_URI = "skill://ocr-orchestrator/references/qa-runbook.md"
+SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "ocr-orchestrator"
+SKILL_FILE_PATH = SKILL_DIR / "SKILL.md"
 
 
 class _BodyLimitExceededError(Exception):
@@ -67,8 +74,16 @@ def _load_skill_markdown() -> str:
         "2. Call ocr_inspect_document\n"
         "3. Call ocr_submit_job -> track job_id\n"
         "4. Poll ocr_job_status with backoff\n"
-        "5. Paginate via ocr_read_result(offset, limit)\n"
+        "5. Check QA gates / ocr_render_qa_pages\n"
+        "6. Paginate via ocr_read_result(offset, limit, variant='clean'|'raw')\n"
     )
+
+
+def _load_reference_markdown(rel_path: str, fallback: str) -> str:
+    candidate = SKILL_DIR / rel_path
+    if candidate.is_file():
+        return candidate.read_text(encoding="utf-8")
+    return fallback
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -318,6 +333,12 @@ def build_providers_from_config(config: OrchestratorConfig) -> dict[str, Any]:
             providers[name] = MineruTianshuProvider(name, pcfg)
         elif pcfg.kind == "mineru_cloud_v4":
             providers[name] = MineruCloudProvider(name, pcfg)
+        elif pcfg.kind == "openai_vlm":
+            providers[name] = OpenAiVlmProvider(
+                name,
+                pcfg,
+                checkpoint_dir=config.storage.staging_root / "vlm_pages" / name,
+            )
         elif pcfg.kind == "mock":
             providers[name] = MockProvider(
                 name,
@@ -351,6 +372,28 @@ def create_mcp_server(config: OrchestratorConfig, scheduler: JobScheduler) -> Fa
     def ocr_orchestrator_skill() -> str:
         """Serve the canonical SKILL.md runbook over MCP resources without drift."""
         return _load_skill_markdown()
+
+    @mcp.resource(POSTPROCESS_RULES_URI, mime_type="text/markdown")
+    def ocr_postprocess_rules_doc() -> str:
+        """Serve progressive-disclosure post-processing rule documentation."""
+        return _load_reference_markdown(
+            "references/postprocess-rules.md",
+            (
+                "# Post-Processing Rules\n"
+                "See repository `skills/ocr-orchestrator/references/postprocess-rules.md`.\n"
+            ),
+        )
+
+    @mcp.resource(QA_RUNBOOK_URI, mime_type="text/markdown")
+    def ocr_qa_runbook_doc() -> str:
+        """Serve progressive-disclosure visual QA & OpenAI VLM runbook documentation."""
+        return _load_reference_markdown(
+            "references/qa-runbook.md",
+            (
+                "# QA & VLM Runbook\n"
+                "See repository `skills/ocr-orchestrator/references/qa-runbook.md`.\n"
+            ),
+        )
 
     @mcp.tool(structured_output=True)
     async def ocr_probe_backends() -> ProbeBackendsResponse:
@@ -399,8 +442,9 @@ def create_mcp_server(config: OrchestratorConfig, scheduler: JobScheduler) -> Fa
         job_id: str,
         offset: int = 0,
         limit: int = DEFAULT_READ_LIMIT_BYTES,
+        variant: Literal["raw", "clean"] = "raw",
     ) -> ReadResultResponse:
-        """Read a bounded UTF-8 slice of a job's Markdown output within `auth_scope`."""
+        """Read a bounded UTF-8 slice of a job's raw or clean Markdown within `auth_scope`."""
         auth_scope = _current_auth_scope()
         res = await asyncio.to_thread(
             scheduler.read_result,
@@ -408,8 +452,24 @@ def create_mcp_server(config: OrchestratorConfig, scheduler: JobScheduler) -> Fa
             job_id=job_id,
             offset=offset,
             limit=limit,
+            variant=variant,
         )
         return ReadResultResponse.model_validate(res)
+
+    @mcp.tool(structured_output=True)
+    async def ocr_render_qa_pages(
+        job_id: str,
+        pages: list[int] | None = None,
+        dpi: int | None = None,
+    ) -> RenderQaPagesResponse:
+        """Render canonical snapshot pages to bounded PNG files for visual QA inspection."""
+        res = await scheduler.render_qa_pages(
+            auth_scope=_current_auth_scope(),
+            job_id=job_id,
+            pages=pages,
+            dpi=dpi,
+        )
+        return RenderQaPagesResponse.model_validate(res)
 
     @mcp.tool(structured_output=True)
     async def ocr_cancel_job(job_id: str) -> CancelJobResponse:

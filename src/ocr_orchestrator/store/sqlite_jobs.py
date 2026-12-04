@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     snapshot_path TEXT,
     result_dir TEXT,
     result_md_path TEXT,
+    clean_md_path TEXT,
     page_manifest_path TEXT,
     qa_summary_path TEXT,
     structural_passed INTEGER,
@@ -155,6 +156,7 @@ def _row_to_job(row: sqlite3.Row) -> JobRecord:
         snapshot_path=row["snapshot_path"] if "snapshot_path" in keys else None,
         result_dir=row["result_dir"] if "result_dir" in keys else None,
         result_md_path=row["result_md_path"] if "result_md_path" in keys else None,
+        clean_md_path=row["clean_md_path"] if "clean_md_path" in keys else None,
         page_manifest_path=row["page_manifest_path"] if "page_manifest_path" in keys else None,
         qa_summary_path=row["qa_summary_path"] if "qa_summary_path" in keys else None,
         structural_passed=(
@@ -258,6 +260,7 @@ class SqliteJobStore:
                     "snapshot_path": "TEXT",
                     "result_dir": "TEXT",
                     "result_md_path": "TEXT",
+                    "clean_md_path": "TEXT",
                     "page_manifest_path": "TEXT",
                     "qa_summary_path": "TEXT",
                     "structural_passed": "INTEGER",
@@ -456,6 +459,7 @@ class SqliteJobStore:
         *,
         result_dir: str,
         result_md_path: str,
+        clean_md_path: str | None = None,
         page_manifest_path: str,
         qa_summary_path: str,
         structural_passed: bool,
@@ -471,6 +475,7 @@ class SqliteJobStore:
                 SET status = ?,
                     result_dir = ?,
                     result_md_path = ?,
+                    clean_md_path = ?,
                     page_manifest_path = ?,
                     qa_summary_path = ?,
                     structural_passed = ?,
@@ -483,6 +488,7 @@ class SqliteJobStore:
                     status.value,
                     result_dir,
                     result_md_path,
+                    clean_md_path,
                     page_manifest_path,
                     qa_summary_path,
                     int(structural_passed),
@@ -494,6 +500,53 @@ class SqliteJobStore:
                 ),
             )
             return cur.rowcount > 0
+
+    def update_reprocessed_job(
+        self,
+        job_id: str,
+        *,
+        result_dir: str,
+        result_md_path: str,
+        clean_md_path: str | None,
+        page_manifest_path: str,
+        qa_summary_path: str,
+        delivery_passed: bool,
+    ) -> JobRecord:
+        """Update terminal job artifact pointers after an offline immutable reprocess."""
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET result_dir = ?,
+                    result_md_path = ?,
+                    clean_md_path = ?,
+                    page_manifest_path = ?,
+                    qa_summary_path = ?,
+                    delivery_passed = ?,
+                    updated_at = ?
+                WHERE job_id = ? AND canonical_job_id IS NULL AND status IN (?, ?)
+                """,
+                (
+                    result_dir,
+                    result_md_path,
+                    clean_md_path,
+                    page_manifest_path,
+                    qa_summary_path,
+                    int(delivery_passed),
+                    now,
+                    job_id,
+                    JobStatus.COMPLETED.value,
+                    JobStatus.PARTIAL.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(
+                    f"Job '{job_id}' is not a canonical completed/partial job."
+                )
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            assert row is not None
+            return _row_to_job(row)
 
     def commit_job_canceled(self, job_id: str, *, error_detail: str) -> JobRecord:
         """Transition `cancel_requested` -> `canceled` and return authoritative DB job row."""

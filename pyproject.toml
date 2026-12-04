@@ -3,12 +3,15 @@ name = "ocr-orchestrator-mcp"
 version = "0.1.0"
 description = "Lightweight async hybrid-routing & quality-gated OCR MCP orchestrator control plane"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0,<1",
     "mcp>=1.9.0,<2",
+    "pillow>=10.4.0,<12",
     "pydantic>=2.7.0,<3",
     "pypdf>=5.1.0,<6",
+    "pypdfium2>=4.30.0,<5",
     "pyyaml>=6.0.1,<7",
 ]
 
@@ -16,12 +19,6 @@ dependencies = [
 ocr-orchestrator-mcp = "ocr_orchestrator.server:main"
 ocr-orchestrator-admin = "ocr_orchestrator.cli:main"
 ocr-orchestrator-stdio = "ocr_orchestrator.stdio_proxy:main"
-
-[project.optional-dependencies]
-# Subject to Phase 3 license review (PyMuPDF is AGPL-3.0)
-pdf = [
-    "pymupdf>=1.24.0",
-]
 
 [dependency-groups]
 dev = [
