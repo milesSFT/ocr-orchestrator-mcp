@@ -1,0 +1,340 @@
+{
+  "schema_version": 1,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "OCR Orchestrator MCP 端到端编排与容错工作流",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "output": "docs/diagrams/ocr-orchestrator-workflow.html",
+    "viewBox": [720, 1080],
+    "views": [
+      {
+        "id": "intake-routing",
+        "label": "接入鉴权与混合路由",
+        "focus": ["client", "gate", "splitter", "router", "scheduler"],
+        "note": "覆盖 OAuth2/Bearer 鉴权、allowlist 防穿越、SHA-256 快照及 Local-First 预算与熔断门控。"
+      },
+      {
+        "id": "exec-faults",
+        "label": "并发执行与故障隔离",
+        "focus": ["scheduler", "providers", "fault_guard", "admin_resolve", "atomic_pub"],
+        "note": "展示 generation 围栏、OpenAI VLM 按页 HTTP-200 断点与 submission_unknown 零自动重试隔离。"
+      },
+      {
+        "id": "atomic-postprocess",
+        "label": "原子发布与中文清洗",
+        "focus": ["providers", "atomic_pub", "postproc"],
+        "note": "从 staging 校验发布到 final_v* 快照目录，并执行 v1 确定性后处理生成 clean.md。"
+      },
+      {
+        "id": "qa-delivery",
+        "label": "视觉 QA 与双变体交付",
+        "focus": ["atomic_pub", "qa_render", "postproc", "delivery", "client"],
+        "note": "针对 missing/unverified/低字数页渲染像素受限 PNG，并提供 raw/clean 双变体分页读取。"
+      }
+    ]
+  },
+  "lanes": [
+    { "id": "mcp", "label": "MCP 入口" },
+    { "id": "intake", "label": "安全接入与切片" },
+    { "id": "routing", "label": "路由与并发调度" },
+    { "id": "exec", "label": "多引擎执行" },
+    { "id": "store", "label": "原子发布与清洗" },
+    { "id": "qa", "label": "视觉 QA 交付" },
+    { "id": "faults", "label": "容错与人工仲裁", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "p1", "label": "接入 · 鉴权 · 切片", "fromCol": 0, "toCol": 1 },
+    { "id": "p2", "label": "路由 · 调度 · 执行", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "p3", "label": "发布 · 清洗 · 交付", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "groups": [
+    { "id": "intake_g", "label": "安全准入", "lane": "intake", "fromCol": 0, "toCol": 1, "variant": "security" },
+    { "id": "routing_g", "label": "调度域", "lane": "routing", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "store_g", "label": "不可变快照", "lane": "store", "fromCol": 4, "toCol": 5, "variant": "dashed" },
+    { "id": "fault_g", "label": "零重发仲裁域", "lane": "faults", "fromCol": 2, "toCol": 3, "variant": "security" }
+  ],
+  "mainPath": [
+    "client",
+    "gate",
+    "splitter",
+    "router",
+    "scheduler",
+    "providers",
+    "atomic_pub",
+    "postproc",
+    "delivery"
+  ],
+  "nodes": [
+    {
+      "id": "client",
+      "lane": "mcp",
+      "col": 0,
+      "type": "external",
+      "label": "Agent CLI",
+      "sublabel": "8 MCP Tools"
+    },
+    {
+      "id": "gate",
+      "lane": "intake",
+      "col": 0,
+      "type": "security",
+      "label": "鉴权准入",
+      "sublabel": "OAuth2 · allow",
+      "tag": "SHA-256 快照"
+    },
+    {
+      "id": "splitter",
+      "lane": "intake",
+      "col": 1,
+      "type": "backend",
+      "label": "无损切片",
+      "sublabel": "split · dedup"
+    },
+    {
+      "id": "router",
+      "lane": "routing",
+      "col": 2,
+      "type": "security",
+      "label": "混合路由",
+      "sublabel": "Budget · 熔断",
+      "tag": "Local-First"
+    },
+    {
+      "id": "scheduler",
+      "lane": "routing",
+      "col": 3,
+      "type": "messagebus",
+      "label": "异步调度",
+      "sublabel": "WAL · 信号量"
+    },
+    {
+      "id": "providers",
+      "lane": "exec",
+      "col": 3,
+      "type": "cloud",
+      "label": "OCR 引擎",
+      "sublabel": "Cloud · VLM",
+      "tag": "HTTP-200 断点"
+    },
+    {
+      "id": "atomic_pub",
+      "lane": "store",
+      "col": 4,
+      "type": "database",
+      "label": "原子汇总",
+      "sublabel": "final_v* 快照"
+    },
+    {
+      "id": "postproc",
+      "lane": "store",
+      "col": 5,
+      "type": "backend",
+      "label": "中文清洗",
+      "sublabel": "v1 · reprocess",
+      "tag": "保护块零污染"
+    },
+    {
+      "id": "qa_render",
+      "lane": "qa",
+      "col": 4,
+      "type": "frontend",
+      "label": "QA 渲染",
+      "sublabel": "pypdfium2",
+      "tag": "像素安全钳位"
+    },
+    {
+      "id": "delivery",
+      "lane": "qa",
+      "col": 5,
+      "type": "frontend",
+      "label": "双变体交付",
+      "sublabel": "raw | clean",
+      "tag": "CI 黄金门禁"
+    },
+    {
+      "id": "fault_guard",
+      "lane": "faults",
+      "col": 2,
+      "type": "security",
+      "label": "故障隔离",
+      "sublabel": "NEEDS_DECISION",
+      "tag": "禁自动重试"
+    },
+    {
+      "id": "admin_resolve",
+      "lane": "faults",
+      "col": 3,
+      "type": "backend",
+      "label": "人工仲裁",
+      "sublabel": "resolve · .lock"
+    }
+  ],
+  "edges": [
+    {
+      "id": "submit-job",
+      "from": "client",
+      "to": "gate",
+      "label": "submit_job",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "drop"
+    },
+    {
+      "id": "snapshot-split",
+      "from": "gate",
+      "to": "splitter"
+    },
+    {
+      "id": "enqueue-route",
+      "from": "splitter",
+      "to": "router",
+      "label": "入队选路",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "drop",
+      "labelSegment": 1
+    },
+    {
+      "id": "router-sched",
+      "from": "router",
+      "to": "scheduler"
+    },
+    {
+      "id": "sched-provider",
+      "from": "scheduler",
+      "to": "providers",
+      "label": "分片提交",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "drop"
+    },
+    {
+      "id": "stage-publish",
+      "from": "providers",
+      "to": "atomic_pub",
+      "label": "staging 校验",
+      "fromSide": "right",
+      "toSide": "top",
+      "via": [[500, 491]],
+      "labelAt": [540, 553]
+    },
+    {
+      "id": "run-postprocess",
+      "from": "atomic_pub",
+      "to": "postproc"
+    },
+    {
+      "id": "trigger-qa",
+      "from": "atomic_pub",
+      "to": "qa_render",
+      "label": "异常采样",
+      "variant": "dashed",
+      "role": "branch",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "drop"
+    },
+    {
+      "id": "clean-deliver",
+      "from": "postproc",
+      "to": "delivery",
+      "label": "clean.md",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "drop",
+      "labelDx": 34,
+      "labelDy": 20
+    },
+    {
+      "id": "qa-assist",
+      "from": "qa_render",
+      "to": "delivery",
+      "variant": "dashed",
+      "role": "return"
+    },
+    {
+      "id": "guard-unknown",
+      "from": "providers",
+      "to": "fault_guard",
+      "label": "unknown",
+      "variant": "security",
+      "role": "error",
+      "fromSide": "left",
+      "toSide": "top",
+      "via": [[300, 491]],
+      "labelSegment": 0
+    },
+    {
+      "id": "escalate-admin",
+      "from": "fault_guard",
+      "to": "admin_resolve"
+    },
+    {
+      "id": "resolve-publish",
+      "from": "admin_resolve",
+      "to": "atomic_pub",
+      "label": "仲裁生效",
+      "variant": "dashed",
+      "role": "branch",
+      "fromSide": "top",
+      "toSide": "left",
+      "via": [[430, 615]],
+      "labelAt": [392, 740]
+    },
+    {
+      "id": "return-client",
+      "from": "delivery",
+      "to": "client",
+      "label": "分页返回",
+      "variant": "emphasis",
+      "role": "return",
+      "fromSide": "right",
+      "toSide": "right",
+      "route": "outside-right"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "4 条不可妥协 P0 不变量",
+      "items": [
+        "allowlist + snapshot 先拷贝后算 SHA-256 防 TOCTOU",
+        "submission_unknown 永不自动重试或 failover 防双倍计费",
+        "raw_merged.md 永久不可变，final_v* 全量临时构筑原子替换",
+        "SQLite generation 围栏拦截过期 worker 状态覆写"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "混合路由、熔断与 VLM 断点",
+      "items": [
+        "Local-First + allow_cloud 显式授权 + egress_budget_ledger 账本",
+        "OpenAiVlmProvider 启用 defer_breaker_success_to_poll=True 延迟成功判决",
+        "config_fingerprint 绑定按页 HTTP-200 断点，避免配置变更误复用",
+        "云端 429/503 按页续传重试，发送后超时转 observation_unavailable"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "确定性后处理 (v1) 与 Reprocess",
+      "items": [
+        "无冲突 nonce 哨兵保护代码围栏、$$ 公式、HTML 表格与行内 span",
+        "同表头/跨页眉无表头续表才合并，异表头表格严格隔离",
+        "行内 span 与 ASCII 边界按还原尾字符智能补空格",
+        "admin reprocess 全程持 .lock 排他锁重建不可变 final_v* 目录"
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "视觉 QA 渲染与质量门禁",
+      "items": [
+        "ocr_render_qa_pages 用 _PDFIUM_LOCK + get_size() 预估像素钳位 DPI",
+        "按 missing -> unverified -> 低字数 -> 首尾页优先采样并限缓存",
+        "CI 门禁：audit_licenses.py (Apache-2.0, 43/43) 零违规",
+        "CI 门禁：eval_golden_corpus.py (5/5, max_cer=0.0)、ruff 与 pytest"
+      ]
+    }
+  ]
+}
