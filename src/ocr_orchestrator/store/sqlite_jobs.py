@@ -8,11 +8,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ocr_orchestrator.models import (
     ACTIVE_JOB_STATUSES,
     TERMINAL_JOB_STATUSES,
     AttemptRecord,
+    BudgetExceededError,
     ChunkRecord,
     ChunkStatus,
     JobRecord,
@@ -89,6 +91,35 @@ CREATE TABLE IF NOT EXISTS chunk_attempts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chunk_id, generation)
+);
+
+CREATE TABLE IF NOT EXISTS egress_budget_ledger (
+    entry_id TEXT PRIMARY KEY,
+    utc_day TEXT NOT NULL,
+    auth_scope TEXT NOT NULL,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs(job_id) ON DELETE CASCADE,
+    provider_name TEXT NOT NULL,
+    egress_class TEXT NOT NULL,
+    reserved_pages INTEGER NOT NULL,
+    estimated_cost_usd REAL NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_day_class
+    ON egress_budget_ledger (utc_day, egress_class, status);
+
+CREATE TABLE IF NOT EXISTS operator_audit_log (
+    audit_id TEXT PRIMARY KEY,
+    chunk_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    prev_status TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    remote_task_id TEXT,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -1183,6 +1214,7 @@ class SqliteJobStore:
     def count_outstanding_remote_chunks(self, provider_name: str) -> int:
         """Count chunks currently occupying or potentially occupying remote capacity."""
         active_remote = (
+            ChunkStatus.SUBMITTING.value,
             ChunkStatus.RUNNING_REMOTE.value,
             ChunkStatus.SUBMISSION_UNKNOWN.value,
             ChunkStatus.NEEDS_DECISION.value,
@@ -1202,6 +1234,401 @@ class SqliteJobStore:
                 (provider_name, *active_remote),
             ).fetchone()
             return int(row["cnt"]) if row else 0
+
+    def get_daily_cloud_usage(self, utc_day: str | None = None) -> dict[str, Any]:
+        """Return reserved + committed cloud pages and USD spend for the UTC day."""
+        day = utc_day or datetime.now(UTC).strftime("%Y-%m-%d")
+        with self._connect(write=False) as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(reserved_pages), 0) AS pages,
+                       COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+                FROM egress_budget_ledger
+                WHERE utc_day = ? AND egress_class = 'cloud' AND status IN ('reserved', 'committed')
+                """,
+                (day,),
+            ).fetchone()
+            return {
+                "utc_day": day,
+                "used_pages": int(row["pages"]) if row else 0,
+                "used_cost_usd": round(float(row["cost_usd"]), 6) if row else 0.0,
+            }
+
+    def reserve_cloud_budget(
+        self,
+        *,
+        job_id: str,
+        auth_scope: str,
+        provider_name: str,
+        pages: int,
+        cost_per_page_usd: float,
+        daily_page_limit: int,
+        daily_cost_limit: float,
+        per_job_page_limit: int,
+        per_job_cost_limit: float,
+    ) -> dict[str, Any]:
+        """Atomically enforce per-job + daily cloud budgets inside `BEGIN IMMEDIATE`."""
+        day = datetime.now(UTC).strftime("%Y-%m-%d")
+        now = _utc_now()
+        est_cost = round(pages * cost_per_page_usd, 6)
+        if pages > per_job_page_limit:
+            raise BudgetExceededError(
+                f"Job pages ({pages}) exceed per_job_cloud_page_limit ({per_job_page_limit})."
+            )
+        if est_cost > per_job_cost_limit + 1e-9:
+            raise BudgetExceededError(
+                f"Estimated cost ${est_cost:.4f} exceeds "
+                f"per_job_cloud_cost_usd_limit (${per_job_cost_limit:.4f})."
+            )
+
+        with self._connect(write=True) as conn:
+            existing = conn.execute(
+                "SELECT * FROM egress_budget_ledger WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if existing is not None and str(existing["status"]) in ("reserved", "committed"):
+                return {
+                    "utc_day": existing["utc_day"],
+                    "reserved_pages": int(existing["reserved_pages"]),
+                    "estimated_cost_usd": float(existing["estimated_cost_usd"]),
+                }
+
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(reserved_pages), 0) AS pages,
+                       COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+                FROM egress_budget_ledger
+                WHERE utc_day = ? AND egress_class = 'cloud' AND status IN ('reserved', 'committed')
+                """,
+                (day,),
+            ).fetchone()
+            used_pages = int(row["pages"]) if row else 0
+            used_cost = float(row["cost_usd"]) if row else 0.0
+            if used_pages + pages > daily_page_limit:
+                raise BudgetExceededError(
+                    f"Daily cloud page limit reached ({used_pages} + {pages} > {daily_page_limit})."
+                )
+            if used_cost + est_cost > daily_cost_limit + 1e-9:
+                raise BudgetExceededError(
+                    f"Daily cloud spend limit reached "
+                    f"(${used_cost:.4f} + ${est_cost:.4f} > ${daily_cost_limit:.4f})."
+                )
+
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE egress_budget_ledger
+                    SET utc_day = ?, auth_scope = ?, provider_name = ?,
+                        reserved_pages = ?, estimated_cost_usd = ?,
+                        status = 'reserved', updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (day, auth_scope, provider_name, pages, est_cost, now, job_id),
+                )
+            else:
+                entry_id = f"bdg-{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO egress_budget_ledger (
+                        entry_id, utc_day, auth_scope, job_id, provider_name,
+                        egress_class, reserved_pages, estimated_cost_usd,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'cloud', ?, ?, 'reserved', ?, ?)
+                    """,
+                    (entry_id, day, auth_scope, job_id, provider_name, pages, est_cost, now, now),
+                )
+            return {
+                "utc_day": day,
+                "reserved_pages": pages,
+                "estimated_cost_usd": est_cost,
+            }
+
+    def settle_cloud_budget(
+        self,
+        job_id: str,
+        *,
+        committed_pages: int,
+        cost_per_page_usd: float,
+        release_all: bool = False,
+    ) -> None:
+        """Finalize or release a previously reserved cloud budget ledger row."""
+        now = _utc_now()
+        new_status = "released" if release_all else "committed"
+        final_pages = 0 if release_all else max(0, committed_pages)
+        final_cost = 0.0 if release_all else round(final_pages * cost_per_page_usd, 6)
+        with self._connect(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE egress_budget_ledger
+                SET status = ?, reserved_pages = ?, estimated_cost_usd = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (new_status, final_pages, final_cost, now, job_id),
+            )
+
+    def list_unresolved_chunks(self) -> list[dict[str, Any]]:
+        """List chunks awaiting operator action (`submission_unknown` or `needs_decision`)."""
+        with self._connect(write=False) as conn:
+            rows = conn.execute(
+                """
+                SELECT c.chunk_id, c.job_id, c.chunk_index, c.page_start, c.page_end,
+                       c.status AS chunk_status, c.current_generation, c.remote_task_id,
+                       c.remote_cancel_state, c.error_detail, c.updated_at,
+                       j.auth_scope, j.engine_family, j.provider_target, j.status AS job_status
+                FROM job_chunks c
+                JOIN jobs j ON j.job_id = c.job_id
+                WHERE c.status IN (?, ?)
+                ORDER BY c.updated_at ASC
+                """,
+                (ChunkStatus.SUBMISSION_UNKNOWN.value, ChunkStatus.NEEDS_DECISION.value),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_operator_retries(self, chunk_id: str) -> int:
+        """Count explicit operator-authorized retries recorded for `chunk_id`."""
+        with self._connect(write=False) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM operator_audit_log "
+                "WHERE chunk_id = ? AND action = 'retry'",
+                (chunk_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def operator_resolve_chunk(
+        self,
+        *,
+        chunk_id: str,
+        action: str,
+        reason: str,
+        remote_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly resolve an unresolved chunk with an audited DB transition."""
+        if action not in ("retry", "abort", "reconcile-id"):
+            raise ValueError(f"Unsupported operator action '{action}'.")
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise ValueError("Operator resolution reason must be non-empty.")
+        now = _utc_now()
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                """
+                SELECT c.*, j.status AS job_status, j.cancel_requested, j.engine_family
+                FROM job_chunks c
+                JOIN jobs j ON j.job_id = c.job_id
+                WHERE c.chunk_id = ?
+                """,
+                (chunk_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown chunk_id: {chunk_id}")
+
+            prev_status = str(row["status"])
+            if prev_status not in (
+                ChunkStatus.SUBMISSION_UNKNOWN.value,
+                ChunkStatus.NEEDS_DECISION.value,
+            ):
+                raise ValueError(
+                    f"Chunk '{chunk_id}' is in '{prev_status}', "
+                    "not submission_unknown/needs_decision."
+                )
+
+            job_id = str(row["job_id"])
+            job_status = str(row["job_status"])
+            if job_status == JobStatus.VERIFYING.value:
+                raise ValueError(f"Cannot resolve chunk while job '{job_id}' is verifying.")
+
+            gen = int(row["current_generation"])
+            assigned_remote_id = row["remote_task_id"]
+
+            if action == "abort":
+                new_status = ChunkStatus.FAILED_PERMANENT.value
+            else:
+                if row["cancel_requested"] or job_status in (
+                    JobStatus.CANCEL_REQUESTED.value,
+                    JobStatus.CANCELED.value,
+                ):
+                    raise ValueError(
+                        f"Cannot {action} chunk of canceled or canceling job '{job_id}'."
+                    )
+                if action == "retry":
+                    new_status = ChunkStatus.FAILED_RETRYABLE.value
+                else:
+                    if not remote_task_id or not remote_task_id.strip():
+                        raise ValueError(
+                            "action='reconcile-id' requires non-empty --remote-task-id."
+                        )
+                    assigned_remote_id = remote_task_id.strip()
+                    new_status = ChunkStatus.RUNNING_REMOTE.value
+
+            audit_detail = f"[operator:{action}] {clean_reason}"
+            conn.execute(
+                """
+                UPDATE job_chunks
+                SET status = ?, remote_task_id = ?, error_detail = ?, updated_at = ?
+                WHERE chunk_id = ?
+                """,
+                (new_status, assigned_remote_id, audit_detail, now, chunk_id),
+            )
+            cur_attempt = conn.execute(
+                "SELECT attempt_id FROM chunk_attempts WHERE chunk_id = ? AND generation = ?",
+                (chunk_id, gen),
+            ).fetchone()
+            if cur_attempt is not None:
+                conn.execute(
+                    """
+                    UPDATE chunk_attempts
+                    SET status = ?, remote_task_id = COALESCE(?, remote_task_id),
+                        error_detail = ?, updated_at = ?
+                    WHERE chunk_id = ? AND generation = ?
+                    """,
+                    (new_status, assigned_remote_id, audit_detail, now, chunk_id, gen),
+                )
+            elif action == "reconcile-id":
+                latest_att = conn.execute(
+                    """
+                    SELECT provider_name, request_digest
+                    FROM chunk_attempts WHERE chunk_id = ?
+                    ORDER BY generation DESC LIMIT 1
+                    """,
+                    (chunk_id,),
+                ).fetchone()
+                prov_name = (
+                    str(latest_att["provider_name"]) if latest_att else str(row["engine_family"])
+                )
+                req_digest = (
+                    str(latest_att["request_digest"])
+                    if latest_att
+                    else "operator-reconciled"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO chunk_attempts (
+                        attempt_id, chunk_id, generation, provider_name, request_digest,
+                        status, remote_task_id, error_detail, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"att-{uuid.uuid4().hex[:12]}",
+                        chunk_id,
+                        gen,
+                        prov_name,
+                        req_digest,
+                        new_status,
+                        assigned_remote_id,
+                        audit_detail,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                latest_att = conn.execute(
+                    """
+                    SELECT attempt_id FROM chunk_attempts WHERE chunk_id = ?
+                    ORDER BY generation DESC LIMIT 1
+                    """,
+                    (chunk_id,),
+                ).fetchone()
+                if latest_att is not None:
+                    conn.execute(
+                        """
+                        UPDATE chunk_attempts
+                        SET status = ?, remote_task_id = COALESCE(?, remote_task_id),
+                            error_detail = ?, updated_at = ?
+                        WHERE attempt_id = ?
+                        """,
+                        (
+                            new_status,
+                            assigned_remote_id,
+                            audit_detail,
+                            now,
+                            latest_att["attempt_id"],
+                        ),
+                    )
+
+            if action in ("retry", "reconcile-id") and job_status in (
+                JobStatus.FAILED.value,
+                JobStatus.PARTIAL.value,
+            ):
+                conn.execute(
+                    "UPDATE jobs SET status = ?, updated_at = ? WHERE job_id = ?",
+                    (JobStatus.RUNNING.value, now, job_id),
+                )
+            elif action == "abort" and job_status == JobStatus.RUNNING.value:
+                sibling_rows = conn.execute(
+                    "SELECT status FROM job_chunks WHERE job_id = ?", (job_id,)
+                ).fetchall()
+                unresolved_or_active = {
+                    ChunkStatus.PENDING.value,
+                    ChunkStatus.SUBMITTING.value,
+                    ChunkStatus.RUNNING_REMOTE.value,
+                    ChunkStatus.STAGING.value,
+                    ChunkStatus.FAILED_RETRYABLE.value,
+                    ChunkStatus.SUBMISSION_UNKNOWN.value,
+                    ChunkStatus.NEEDS_DECISION.value,
+                }
+                statuses = [str(r["status"]) for r in sibling_rows]
+                if not any(s in unresolved_or_active for s in statuses) and not any(
+                    s == ChunkStatus.COMMITTED.value for s in statuses
+                ):
+                    conn.execute(
+                        "UPDATE jobs SET status = ?, error_detail = ?, updated_at = ? "
+                        "WHERE job_id = ?",
+                        (
+                            JobStatus.FAILED.value,
+                            f"Aborted by operator: {clean_reason}",
+                            now,
+                            job_id,
+                        ),
+                    )
+
+            audit_id = f"aud-{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO operator_audit_log (
+                    audit_id, chunk_id, job_id, action, reason,
+                    prev_status, new_status, remote_task_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    audit_id,
+                    chunk_id,
+                    job_id,
+                    action,
+                    clean_reason,
+                    prev_status,
+                    new_status,
+                    assigned_remote_id,
+                    now,
+                ),
+            )
+            return {
+                "audit_id": audit_id,
+                "chunk_id": chunk_id,
+                "job_id": job_id,
+                "action": action,
+                "prev_status": prev_status,
+                "new_status": new_status,
+                "remote_task_id": assigned_remote_id,
+            }
+
+    def list_operator_audit(
+        self, *, chunk_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List recent operator resolution audit records."""
+        if limit < 1:
+            raise ValueError("limit must be >= 1.")
+        with self._connect(write=False) as conn:
+            if chunk_id:
+                rows = conn.execute(
+                    "SELECT * FROM operator_audit_log "
+                    "WHERE chunk_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (chunk_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM operator_audit_log ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
     def resolve_job(self, job_id: str, *, auth_scope: str) -> tuple[JobRecord | None, bool]:
         """Resolve `job_id` or its canonical target strictly inside `auth_scope`."""

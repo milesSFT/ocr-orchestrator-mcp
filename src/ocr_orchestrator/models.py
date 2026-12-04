@@ -170,8 +170,12 @@ class AttemptRecord(BaseModel):
     updated_at: str
 
 
+class BudgetExceededError(RuntimeError):
+    """Raised when a cloud OCR job would violate configured daily or per-job budgets."""
+
+
 class BackendProbeItem(BaseModel):
-    """Health, auth, and slot availability summary for one OCR backend."""
+    """Health, auth, circuit, and slot availability summary for one OCR backend."""
 
     provider: str
     available: bool
@@ -179,6 +183,8 @@ class BackendProbeItem(BaseModel):
     authenticated: bool
     accepting_tasks: bool
     egress_class: str
+    circuit_state: str = "closed"
+    cost_per_page_usd: float = 0.0
     latency_ms: float
     queue_depth: int | None = None
     concurrency_slots: int
@@ -191,6 +197,7 @@ class ProbeBackendsResponse(BaseModel):
 
     backends: list[BackendProbeItem] = Field(default_factory=list)
     default_engine: str | None = None
+    cloud_budget: dict[str, Any] | None = None
 
 
 class InspectDocumentResponse(PdfInspectSummary):

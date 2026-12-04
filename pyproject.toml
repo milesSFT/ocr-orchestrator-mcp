@@ -14,6 +14,8 @@ dependencies = [
 
 [project.scripts]
 ocr-orchestrator-mcp = "ocr_orchestrator.server:main"
+ocr-orchestrator-admin = "ocr_orchestrator.cli:main"
+ocr-orchestrator-stdio = "ocr_orchestrator.stdio_proxy:main"
 
 [project.optional-dependencies]
 # Subject to Phase 3 license review (PyMuPDF is AGPL-3.0)

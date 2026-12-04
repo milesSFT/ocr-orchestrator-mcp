@@ -7,6 +7,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import BinaryIO, Literal
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -18,6 +19,37 @@ class PathAccessDeniedError(PermissionError):
     """Raised when a caller supplies an out-of-root, unsafe, or oversized file path."""
 
 
+class OAuth2Config(BaseModel):
+    """Optional OAuth 2.1 Resource Server (RFC 9728 + HS256/Introspection) settings."""
+
+    enabled: bool = False
+    issuer: str | None = None
+    audience: str | None = None
+    resource_url: str | None = None
+    required_scopes: list[str] = Field(default_factory=lambda: ["ocr:use"])
+    hmac_secret_env: str | None = None
+    introspection_url: str | None = None
+    introspection_client_id: str | None = None
+    introspection_client_secret_env: str | None = None
+    introspection_cache_ttl_s: float = Field(default=30.0, ge=0.0)
+    introspection_cache_max_entries: int = Field(default=1024, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_oauth2_settings(self) -> OAuth2Config:
+        if self.introspection_url:
+            parsed = urlparse(self.introspection_url.strip())
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme.lower() not in ("http", "https") or not host:
+                raise ValueError("oauth2.introspection_url must be a valid http(s) URL.")
+            if host not in {"127.0.0.1", "localhost", "::1"} and parsed.scheme.lower() != "https":
+                raise ValueError("Non-loopback oauth2.introspection_url must use https://.")
+        if self.enabled and not (self.hmac_secret_env or self.introspection_url):
+            raise ValueError(
+                "server.oauth2.enabled=True requires hmac_secret_env or introspection_url."
+            )
+        return self
+
+
 class ServerConfig(BaseModel):
     """Stateless Streamable HTTP MCP server listener and auth settings."""
 
@@ -27,6 +59,7 @@ class ServerConfig(BaseModel):
     bearer_token_env: str = "OCR_ORCHESTRATOR_TOKEN"
     auth_principal_id: str = "default-bearer"
     auth_tokens: dict[str, str] = Field(default_factory=dict)
+    oauth2: OAuth2Config = Field(default_factory=OAuth2Config)
     allowed_hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1", "localhost"])
     allowed_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:8765", "http://localhost:8765"]
@@ -65,6 +98,15 @@ class RetryConfig(BaseModel):
     max_backoff_s: float = Field(default=30.0, gt=0)
 
 
+class BudgetConfig(BaseModel):
+    """Hard daily and per-job limits guarding cloud failover spend."""
+
+    daily_cloud_page_limit: int = Field(default=500, ge=0)
+    daily_cloud_cost_usd_limit: float = Field(default=5.0, ge=0.0)
+    per_job_cloud_page_limit: int = Field(default=200, ge=0)
+    per_job_cloud_cost_usd_limit: float = Field(default=2.0, ge=0.0)
+
+
 class ProviderConfig(BaseModel):
     """Configuration for an external black-box OCR backend."""
 
@@ -75,6 +117,9 @@ class ProviderConfig(BaseModel):
     concurrency_slots: int = Field(default=2, ge=1)
     max_remote_inflight: int | None = Field(default=None, ge=1)
     deadline_s: float = Field(default=600.0, gt=0)
+    cost_per_page_usd: float = Field(default=0.0, ge=0.0)
+    circuit_failure_threshold: int = Field(default=3, ge=1)
+    circuit_cooldown_s: float = Field(default=60.0, gt=0.0)
     image_digest: str | None = None
     username: str | None = None
     password_env: str | None = None
@@ -82,15 +127,36 @@ class ProviderConfig(BaseModel):
     trust_env: bool = False
     default_backend: str = "pipeline"
     default_method: str = "auto"
+    model_version: str = "pipeline"
+    language: str = "ch"
     poll_interval_s: float = Field(default=2.0, gt=0)
     max_image_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
     max_total_image_bytes: int = Field(default=100 * 1024 * 1024, ge=1024)
     max_images_per_chunk: int = Field(default=200, ge=1)
+    allowed_upload_hosts: list[str] = Field(default_factory=lambda: ["*.aliyuncs.com"])
+    allowed_download_hosts: list[str] = Field(
+        default_factory=lambda: [
+            "cdn-mineru.openxlab.org.cn",
+            "*.openxlab.org.cn",
+            "*.aliyuncs.com",
+        ]
+    )
+    max_zip_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
+    max_zip_uncompressed_bytes: int = Field(default=300 * 1024 * 1024, ge=1024)
 
     @model_validator(mode="after")
-    def _default_mock_egress(self) -> ProviderConfig:
+    def _validate_provider_egress(self) -> ProviderConfig:
         if self.kind == "mock" and self.egress_class == "unclassified":
             self.egress_class = "local"
+        if self.kind == "mineru_cloud_v4":
+            if self.egress_class != "cloud":
+                raise ValueError("Provider kind 'mineru_cloud_v4' must set egress_class='cloud'.")
+            if self.base_url:
+                parsed = urlparse(self.base_url.strip())
+                if parsed.scheme.lower() != "https" or not parsed.hostname:
+                    raise ValueError(
+                        "Provider kind 'mineru_cloud_v4' requires an https:// base_url."
+                    )
         return self
 
 
@@ -101,13 +167,14 @@ class OrchestratorConfig(BaseModel):
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     retry: RetryConfig = Field(default_factory=RetryConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_runtime_invariants(self) -> OrchestratorConfig:
         """Validate reserved HTTP route conflicts and storage/import isolation."""
         norm_mcp = self.server.mcp_path.rstrip("/") or "/"
-        if norm_mcp in ("/", "/healthz"):
+        if norm_mcp in ("/", "/healthz", "/.well-known/oauth-protected-resource"):
             raise ValueError(
                 f"server.mcp_path '{self.server.mcp_path}' conflicts with reserved routes."
             )

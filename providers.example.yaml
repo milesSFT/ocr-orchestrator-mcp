@@ -25,6 +25,12 @@ retry:
   base_backoff_s: 2.0
   max_backoff_s: 30.0
 
+budget:
+  daily_cloud_page_limit: 500
+  daily_cloud_cost_usd_limit: 5.0
+  per_job_cloud_page_limit: 200
+  per_job_cloud_cost_usd_limit: 2.0
+
 providers:
   mineru_tianshu:
     kind: "mineru_tianshu_rest"
@@ -46,3 +52,17 @@ providers:
     egress_class: "local"
     concurrency_slots: 4
     deadline_s: 30.0
+  mineru_cloud:
+    kind: "mineru_cloud_v4"
+    enabled: false
+    egress_class: "cloud"
+    base_url: "https://mineru.net/api/v4"
+    api_key_env: "MINERU_API_KEY"
+    default_backend: "pipeline"
+    default_method: "auto"
+    model_version: "pipeline"
+    language: "ch"
+    poll_interval_s: 2.0
+    concurrency_slots: 2
+    deadline_s: 600.0
+    cost_per_page_usd: 0.005

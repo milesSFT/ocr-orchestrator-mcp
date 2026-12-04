@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ocr_orchestrator.auth_oauth import OAuth2TokenVerifier
 from ocr_orchestrator.config import OrchestratorConfig, load_config
 from ocr_orchestrator.models import (
     CancelJobResponse,
@@ -34,7 +35,7 @@ from ocr_orchestrator.models import (
     SubmitJobResponse,
 )
 from ocr_orchestrator.pipeline.scheduler import DEFAULT_READ_LIMIT_BYTES, JobScheduler
-from ocr_orchestrator.providers import MineruTianshuProvider, MockProvider
+from ocr_orchestrator.providers import MineruCloudProvider, MineruTianshuProvider, MockProvider
 
 _AUTH_SCOPE_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "ocr_auth_scope", default=None
@@ -163,6 +164,7 @@ class SecurityMiddleware:
         allowed_hosts: list[str] | None = None,
         allowed_origins: list[str] | None = None,
         max_request_body_bytes: int = 1_048_576,
+        oauth_verifier: OAuth2TokenVerifier | None = None,
         dev_no_auth: bool = False,
     ) -> None:
         self._app = app
@@ -173,6 +175,7 @@ class SecurityMiddleware:
         self._allowed_hosts = list(allowed_hosts or ["127.0.0.1", "localhost"])
         self._allowed_origins = list(allowed_origins or [])
         self._max_body_bytes = max_request_body_bytes
+        self._oauth_verifier = oauth_verifier
         self._dev_no_auth = dev_no_auth
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -204,6 +207,13 @@ class SecurityMiddleware:
         if path == "/healthz" and method == "GET":
             await self._app(scope, receive, send)
             return
+        if (
+            self._oauth_verifier is not None
+            and path == "/.well-known/oauth-protected-resource"
+            and method == "GET"
+        ):
+            await self._app(scope, receive, send)
+            return
 
         origin = (grouped_headers.get("origin") or [None])[0]
         if origin is not None and not _origin_allowed(origin, self._allowed_origins):
@@ -213,9 +223,18 @@ class SecurityMiddleware:
             return
 
         auth_header = (grouped_headers.get("authorization") or [None])[0]
-        auth_scope = self._authenticate(auth_header)
+        auth_scope = await self._authenticate(auth_header)
         if auth_scope is None:
-            await JSONResponse({"error": "Unauthorized"}, status_code=401)(scope, receive, send)
+            unauth_headers: dict[str, str] = {}
+            if self._oauth_verifier is not None:
+                rm_url = self._oauth_verifier.resource_metadata_url(
+                    request_scheme=str(scope.get("scheme") or "http"),
+                    host_header=host_header,
+                )
+                unauth_headers["WWW-Authenticate"] = f'Bearer resource_metadata="{rm_url}"'
+            await JSONResponse(
+                {"error": "Unauthorized"}, status_code=401, headers=unauth_headers
+            )(scope, receive, send)
             return
 
         cl_header = (grouped_headers.get("content-length") or [None])[0]
@@ -261,7 +280,7 @@ class SecurityMiddleware:
         finally:
             _AUTH_SCOPE_VAR.reset(token_ctx)
 
-    def _authenticate(self, auth_header: str | None) -> str | None:
+    async def _authenticate(self, auth_header: str | None) -> str | None:
         if self._dev_no_auth:
             return "principal:dev-local"
         if not auth_header:
@@ -272,6 +291,8 @@ class SecurityMiddleware:
         presented = auth_header[len(prefix) :].strip()
         if not presented:
             return None
+        if self._oauth_verifier is not None:
+            return await self._oauth_verifier.verify(presented)
         presented_bytes = presented.encode("utf-8")
 
         if self._auth_tokens:
@@ -295,6 +316,8 @@ def build_providers_from_config(config: OrchestratorConfig) -> dict[str, Any]:
             continue
         if pcfg.kind == "mineru_tianshu_rest":
             providers[name] = MineruTianshuProvider(name, pcfg)
+        elif pcfg.kind == "mineru_cloud_v4":
+            providers[name] = MineruCloudProvider(name, pcfg)
         elif pcfg.kind == "mock":
             providers[name] = MockProvider(
                 name,
@@ -302,7 +325,7 @@ def build_providers_from_config(config: OrchestratorConfig) -> dict[str, Any]:
                 egress_class=pcfg.egress_class,
             )
         else:
-            raise ValueError(f"Unsupported provider kind in Phase 1: {pcfg.kind}")
+            raise ValueError(f"Unsupported provider kind: {pcfg.kind}")
     return providers
 
 
@@ -408,6 +431,7 @@ def create_asgi_app(
     config: OrchestratorConfig,
     *,
     scheduler: JobScheduler | None = None,
+    oauth_verifier: OAuth2TokenVerifier | None = None,
     dev_no_auth: bool = False,
     bind_host: str | None = None,
 ) -> ASGIApp:
@@ -419,6 +443,9 @@ def create_asgi_app(
             f"Refusing dev_no_auth=True on non-loopback bind host '{effective_host}'."
         )
 
+    active_verifier = oauth_verifier or (
+        OAuth2TokenVerifier(config.server.oauth2) if config.server.oauth2.enabled else None
+    )
     active_scheduler = scheduler or JobScheduler(
         config, providers=build_providers_from_config(config)
     )
@@ -430,6 +457,11 @@ def create_asgi_app(
             {"status": "ok", "service": "ocr-orchestrator-mcp", "stateless_http": True}
         )
 
+    async def _oauth_metadata(request: Request) -> JSONResponse:
+        assert active_verifier is not None
+        default_res = str(request.base_url).rstrip("/") + config.server.mcp_path
+        return JSONResponse(active_verifier.protected_resource_metadata(default_res))
+
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
         await active_scheduler.startup()
@@ -437,15 +469,20 @@ def create_asgi_app(
             async with mcp.session_manager.run():
                 yield
         finally:
-            await active_scheduler.shutdown()
+            try:
+                await active_scheduler.shutdown()
+            finally:
+                if active_verifier is not None:
+                    await active_verifier.aclose()
 
-    starlette_app = Starlette(
-        routes=[
-            Route("/healthz", _healthz, methods=["GET"]),
-            Mount("/", app=inner_mcp_app),
-        ],
-        lifespan=_lifespan,
-    )
+    routes: list[Route | Mount] = [Route("/healthz", _healthz, methods=["GET"])]
+    if active_verifier is not None:
+        routes.append(
+            Route("/.well-known/oauth-protected-resource", _oauth_metadata, methods=["GET"])
+        )
+    routes.append(Mount("/", app=inner_mcp_app))
+
+    starlette_app = Starlette(routes=routes, lifespan=_lifespan)
     return SecurityMiddleware(
         starlette_app,
         mcp_path=config.server.mcp_path,
@@ -455,6 +492,7 @@ def create_asgi_app(
         allowed_hosts=config.server.allowed_hosts,
         allowed_origins=config.server.allowed_origins,
         max_request_body_bytes=config.server.max_request_body_bytes,
+        oauth_verifier=active_verifier,
         dev_no_auth=dev_no_auth,
     )
 
@@ -490,7 +528,15 @@ def main(argv: list[str] | None = None) -> int:
             f"Refusing --dev-no-auth on non-loopback host '{host}' (loopback only)."
         )
 
-    if not args.dev_no_auth and not cfg.server.auth_tokens:
+    if not args.dev_no_auth and cfg.server.oauth2.enabled:
+        if not cfg.server.oauth2.introspection_url:
+            hmac_env = cfg.server.oauth2.hmac_secret_env or ""
+            if not hmac_env or not os.environ.get(hmac_env, "").strip():
+                raise SystemExit(
+                    "Refusing to start with oauth2.enabled=True without introspection_url "
+                    f"or populated hmac_secret_env '{hmac_env}'."
+                )
+    elif not args.dev_no_auth and not cfg.server.auth_tokens:
         if not os.environ.get(cfg.server.bearer_token_env, "").strip():
             raise SystemExit(
                 f"Refusing to start without {cfg.server.bearer_token_env} set "

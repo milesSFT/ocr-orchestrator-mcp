@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ from ocr_orchestrator.config import (
 from ocr_orchestrator.models import (
     TERMINAL_JOB_STATUSES,
     AttemptRecord,
+    BudgetExceededError,
     ChunkRecord,
     ChunkStatus,
     JobRecord,
@@ -44,6 +46,7 @@ from ocr_orchestrator.pipeline.pdf_utils import (
     snapshot_open_file_and_hash,
     split_pdf_lossless,
 )
+from ocr_orchestrator.pipeline.routing import CircuitBreaker
 from ocr_orchestrator.providers.base import (
     OcrProvider,
     PollResult,
@@ -133,6 +136,7 @@ class JobScheduler:
         self._providers: dict[str, OcrProvider] = providers or {}
         self._upload_sems: dict[str, asyncio.Semaphore] = {}
         self._inflight_sems: dict[str, asyncio.Semaphore] = {}
+        self._breakers: dict[str, CircuitBreaker] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._use_process_pool = use_process_pool
@@ -156,6 +160,15 @@ class JobScheduler:
         )
         self._upload_sems.setdefault(name, asyncio.Semaphore(up))
         self._inflight_sems.setdefault(name, asyncio.Semaphore(inflight))
+        if name not in self._breakers:
+            thresh = prov_cfg.circuit_failure_threshold if prov_cfg else 3
+            cooldown = prov_cfg.circuit_cooldown_s if prov_cfg else 60.0
+            self._breakers[name] = CircuitBreaker(failure_threshold=thresh, cooldown_s=cooldown)
+
+    def get_circuit_breaker(self, name: str) -> CircuitBreaker:
+        """Return or initialize the circuit breaker for `name`."""
+        self._ensure_provider_semaphores(name)
+        return self._breakers[name]
 
     def register_provider(self, provider: OcrProvider, *, concurrency_slots: int = 2) -> None:
         """Register or replace an OCR provider and its upload/in-flight semaphores."""
@@ -171,6 +184,11 @@ class JobScheduler:
             ),
         )
         self._inflight_sems[provider.name] = asyncio.Semaphore(inflight)
+        thresh = prov_cfg.circuit_failure_threshold if prov_cfg else 3
+        cooldown = prov_cfg.circuit_cooldown_s if prov_cfg else 60.0
+        self._breakers[provider.name] = CircuitBreaker(
+            failure_threshold=thresh, cooldown_s=cooldown
+        )
 
     async def _db(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
@@ -253,6 +271,7 @@ class JobScheduler:
                     JobStatus.FAILED,
                     error_detail="Process restarted before input snapshot completed",
                 )
+                await self._settle_cloud_budget_if_needed(job, [])
                 continue
             if job.status == JobStatus.CANCEL_REQUESTED:
                 self._launch_job_task(job.job_id, self._recover_cancel_job(job))
@@ -313,24 +332,52 @@ class JobScheduler:
             if cfg is not None and not cfg.enabled:
                 raise ValueError(f"Engine '{engine}' is disabled.")
             self._check_provider_egress(prov, allow_cloud=allow_cloud)
+            if not self.get_circuit_breaker(engine).allow_request():
+                raise RuntimeError(f"Circuit breaker is open for provider '{engine}'.")
             return prov
 
+        # Pass 1: local-first routing across healthy/closed/half_open local providers
         for name, prov in self._providers.items():
             cfg = self._cfg.providers.get(name)
             if cfg is not None and not cfg.enabled:
                 continue
-            egress = getattr(prov, "egress_class", "unclassified")
-            if egress == "local" or (egress == "cloud" and allow_cloud):
-                return prov
+            if getattr(prov, "egress_class", "unclassified") == "local":
+                if self.get_circuit_breaker(name).allow_request():
+                    return prov
 
-        raise PathAccessDeniedError(
-            "No enabled OCR provider satisfies local/cloud egress policy."
+        # Pass 2: authorized cloud failover ONLY when allow_cloud=True and local is unavailable
+        if allow_cloud:
+            for name, prov in self._providers.items():
+                cfg = self._cfg.providers.get(name)
+                if cfg is not None and not cfg.enabled:
+                    continue
+                if getattr(prov, "egress_class", "unclassified") == "cloud":
+                    if self.get_circuit_breaker(name).allow_request():
+                        return prov
+
+        msg = (
+            "No eligible OCR provider available (all enabled local and cloud providers "
+            "unavailable or circuit-open)."
+            if allow_cloud
+            else (
+                "No eligible OCR provider available "
+                "(local unavailable/tripped and cloud disallowed)."
+            )
         )
+        raise PathAccessDeniedError(msg)
 
     async def probe_backends(self) -> dict[str, Any]:
-        """Concurrently probe registered providers and report live availability & slots."""
+        """Concurrently probe providers and report live slots, circuit state & cloud budget."""
+        usage = await self._db(self._store.get_daily_cloud_usage)
+        cloud_budget = {
+            **usage,
+            "daily_page_limit": self._cfg.budget.daily_cloud_page_limit,
+            "daily_cost_usd_limit": self._cfg.budget.daily_cloud_cost_usd_limit,
+            "per_job_page_limit": self._cfg.budget.per_job_cloud_page_limit,
+            "per_job_cost_usd_limit": self._cfg.budget.per_job_cloud_cost_usd_limit,
+        }
         if not self._providers:
-            return {"backends": [], "default_engine": None}
+            return {"backends": [], "default_engine": None, "cloud_budget": cloud_budget}
 
         results = await asyncio.gather(*(p.probe() for p in self._providers.values()))
         backends = []
@@ -347,14 +394,18 @@ class JobScheduler:
             )
             sem_slots = sem._value if sem is not None else r.concurrency_slots
             avail_slots = max(0, min(sem_slots, max_inflight - outstanding))
+            breaker_state = self.get_circuit_breaker(r.provider_name).state
+            cost_pp = prov_cfg.cost_per_page_usd if prov_cfg else 0.0
             backends.append(
                 {
                     "provider": r.provider_name,
-                    "available": r.available,
+                    "available": r.available and breaker_state != "open",
                     "network_alive": r.network_alive,
                     "authenticated": r.authenticated,
                     "accepting_tasks": r.accepting_tasks,
                     "egress_class": r.egress_class,
+                    "circuit_state": breaker_state,
+                    "cost_per_page_usd": cost_pp,
                     "latency_ms": r.latency_ms,
                     "queue_depth": r.queue_depth,
                     "concurrency_slots": r.concurrency_slots,
@@ -362,8 +413,15 @@ class JobScheduler:
                     "detail": r.detail,
                 }
             )
-        default_engine = next((r.provider_name for r in results if r.available), None)
-        return {"backends": backends, "default_engine": default_engine}
+        default_engine = next(
+            (b["provider"] for b in backends if b["available"] and b["egress_class"] == "local"),
+            None,
+        ) or next((b["provider"] for b in backends if b["available"]), None)
+        return {
+            "backends": backends,
+            "default_engine": default_engine,
+            "cloud_budget": cloud_budget,
+        }
 
     async def inspect_document(self, raw_file_path: str) -> dict[str, Any]:
         """Verify open handle within import roots and inspect PDF from that exact handle."""
@@ -412,11 +470,13 @@ class JobScheduler:
         resolved, open_fh = await asyncio.to_thread(
             open_allowed_input_file, raw_file_path, self._cfg.security
         )
+        selected_provider: OcrProvider | None = None
         try:
             effective_cloud = is_cloud_allowed(
                 resolved, requested_allow_cloud=allow_cloud, security=self._cfg.security
             )
             provider = self._select_provider(engine, allow_cloud=effective_cloud)
+            selected_provider = provider
             self._ensure_provider_semaphores(provider.name)
             prov_cfg = self._cfg.providers.get(provider.name)
             backend_name = prov_cfg.default_backend if prov_cfg else "pipeline"
@@ -447,6 +507,8 @@ class JobScheduler:
                 max_active_jobs_per_scope=self._cfg.security.max_active_jobs_per_scope,
             )
         except Exception:
+            if selected_provider is not None:
+                self.get_circuit_breaker(selected_provider.name).release_probe()
             open_fh.close()
             raise
 
@@ -497,12 +559,40 @@ class JobScheduler:
                 expected_pages=pdf_info.page_count,
             )
             if dup_job_id is not None:
+                self.get_circuit_breaker(provider.name).release_probe()
                 await asyncio.to_thread(
                     shutil.rmtree, self._cfg.storage.artifact_root / job_id, True
                 )
                 return
             if active_job.cancel_requested or active_job.status in TERMINAL_JOB_STATUSES:
+                self.get_circuit_breaker(provider.name).release_probe()
                 return
+
+            if getattr(provider, "egress_class", "unclassified") == "cloud":
+                prov_cfg = self._cfg.providers.get(provider.name)
+                cost_pp = prov_cfg.cost_per_page_usd if prov_cfg else 0.0
+                try:
+                    await self._db(
+                        self._store.reserve_cloud_budget,
+                        job_id=active_job.job_id,
+                        auth_scope=active_job.auth_scope,
+                        provider_name=provider.name,
+                        pages=pdf_info.page_count,
+                        cost_per_page_usd=cost_pp,
+                        daily_page_limit=self._cfg.budget.daily_cloud_page_limit,
+                        daily_cost_limit=self._cfg.budget.daily_cloud_cost_usd_limit,
+                        per_job_page_limit=self._cfg.budget.per_job_cloud_page_limit,
+                        per_job_cost_limit=self._cfg.budget.per_job_cloud_cost_usd_limit,
+                    )
+                except BudgetExceededError as exc:
+                    self.get_circuit_breaker(provider.name).release_probe()
+                    await self._db(
+                        self._store.update_job_status,
+                        active_job.job_id,
+                        JobStatus.FAILED,
+                        error_detail=f"Cloud budget denied: {exc}",
+                    )
+                    return
 
             chunks_dir = self._cfg.storage.artifact_root / job_id / "input" / "chunks"
             split_items = await asyncio.to_thread(
@@ -533,14 +623,20 @@ class JobScheduler:
             )
             await self._finalize_job(active_job.job_id, pdf_info.page_count)
         except asyncio.CancelledError:
+            self.get_circuit_breaker(provider.name).release_probe()
             raise
         except Exception as exc:
+            self.get_circuit_breaker(provider.name).release_probe()
             await self._db(
                 self._store.update_job_status,
                 job_id,
                 JobStatus.FAILED,
                 error_detail=str(exc),
             )
+            with contextlib.suppress(Exception):
+                cur_job = await self._db(self._store.get_job_internal, job_id)
+                cur_chunks = await self._db(self._store.get_chunks, job_id)
+                await self._settle_cloud_budget_if_needed(cur_job or job, cur_chunks)
 
     async def _recover_cancel_job(self, job: JobRecord) -> None:
         try:
@@ -565,6 +661,7 @@ class JobScheduler:
                     JobStatus.FAILED,
                     error_detail=f"Recovery failed: provider '{job.engine_family}' not registered",
                 )
+                await self._settle_cloud_budget_if_needed(job, [])
                 return
 
             current_target = getattr(provider, "target_identity", provider.name)
@@ -578,6 +675,8 @@ class JobScheduler:
                         f"(persisted={job.provider_target!r}, current={current_target!r})"
                     ),
                 )
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
                 return
 
             current_cloud_allowed = is_cloud_allowed(
@@ -595,6 +694,8 @@ class JobScheduler:
                     JobStatus.FAILED,
                     error_detail=f"Recovery blocked by current egress policy: {exc}",
                 )
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
                 return
 
             self._ensure_provider_semaphores(provider.name)
@@ -614,6 +715,9 @@ class JobScheduler:
                 JobStatus.FAILED,
                 error_detail=f"Recovery coordinator error: {exc}",
             )
+            with contextlib.suppress(Exception):
+                cur_chunks = await self._db(self._store.get_chunks, job.job_id)
+                await self._settle_cloud_budget_if_needed(job, cur_chunks)
 
     async def _recover_staging_chunk(
         self, job: JobRecord, chunk: ChunkRecord, provider: OcrProvider
@@ -714,8 +818,10 @@ class JobScheduler:
             return
 
         if chunk.status in (ChunkStatus.PENDING, ChunkStatus.FAILED_RETRYABLE):
+            extra_retries = await self._db(self._store.count_operator_retries, chunk.chunk_id)
+            effective_max = self._cfg.retry.max_attempts + extra_retries
             next_attempt = len(attempts) + 1
-            if next_attempt > self._cfg.retry.max_attempts:
+            if next_attempt > effective_max:
                 if attempts:
                     latest = attempts[-1]
                     await self._db(
@@ -724,7 +830,7 @@ class JobScheduler:
                         chunk_id=chunk.chunk_id,
                         generation=latest.generation,
                         permanent=True,
-                        reason=f"Retry budget exhausted ({self._cfg.retry.max_attempts})",
+                        reason=f"Retry budget exhausted ({effective_max})",
                     )
                 else:
                     await self._db(
@@ -743,6 +849,7 @@ class JobScheduler:
                     job.method,
                     job.backend,
                     starting_attempt_idx=next_attempt,
+                    max_attempts_override=effective_max,
                 )
             else:
                 await self._db(
@@ -912,6 +1019,7 @@ class JobScheduler:
         backend: str | None,
         *,
         starting_attempt_idx: int = 1,
+        max_attempts_override: int | None = None,
     ) -> None:
         try:
             await self._process_chunk(
@@ -922,6 +1030,7 @@ class JobScheduler:
                 method,
                 backend,
                 starting_attempt_idx=starting_attempt_idx,
+                max_attempts_override=max_attempts_override,
             )
         except asyncio.CancelledError:
             raise
@@ -966,8 +1075,13 @@ class JobScheduler:
         backend: str | None,
         *,
         starting_attempt_idx: int = 1,
+        max_attempts_override: int | None = None,
     ) -> None:
-        max_attempts = self._cfg.retry.max_attempts
+        max_attempts = (
+            max_attempts_override
+            if max_attempts_override is not None
+            else self._cfg.retry.max_attempts
+        )
         self._ensure_provider_semaphores(provider.name)
         upload_sem = self._upload_sems[provider.name]
         inflight_sem = self._inflight_sems[provider.name]
@@ -984,12 +1098,15 @@ class JobScheduler:
                         request_digest=req_digest,
                     )
                     if attempt is None:
+                        self.get_circuit_breaker(provider.name).release_probe()
                         return
                     try:
                         sub = await provider.submit_chunk(
                             chunk_pdf_path, backend=backend, method=method
                         )
+                        self.get_circuit_breaker(provider.name).record_success()
                     except ProviderSubmissionUnknownError as exc:
+                        self.get_circuit_breaker(provider.name).record_failure()
                         await self._db(
                             self._store.mark_submission_unknown,
                             attempt_id=attempt.attempt_id,
@@ -997,8 +1114,12 @@ class JobScheduler:
                             generation=attempt.generation,
                             reason=str(exc),
                         )
-                        return  # NEVER auto-retry submission_unknown
+                        return  # NEVER auto-retry submission_unknown or fail over
                     except ProviderDefiniteError as exc:
+                        if exc.retryable:
+                            self.get_circuit_breaker(provider.name).record_failure()
+                        else:
+                            self.get_circuit_breaker(provider.name).release_probe()
                         is_perm = (not exc.retryable) or (attempt_idx >= max_attempts)
                         await self._db(
                             self._store.mark_chunk_failed,
@@ -1057,6 +1178,7 @@ class JobScheduler:
                 JobStatus.FAILED,
                 error_detail="No chunks registered",
             )
+            await self._settle_cloud_budget_if_needed(job, [])
             return
 
         if any(c.status in ACTIVE_CHUNK_STATES for c in chunks):
@@ -1121,9 +1243,11 @@ class JobScheduler:
                 referenced_chunks,
                 raw_md.parent,
             )
+            await self._settle_cloud_budget_if_needed(job, chunks)
             return
 
         if len(canceled) == len(chunks):
+            await self._settle_cloud_budget_if_needed(job, chunks)
             await self._db(
                 self._store.update_job_status,
                 job_id,
@@ -1132,6 +1256,7 @@ class JobScheduler:
             )
             return
 
+        await self._settle_cloud_budget_if_needed(job, chunks)
         detail = (
             f"0/{len(chunks)} chunks committed; "
             f"{len(unknown)} submission_unknown; {len(needs_decision)} needs_decision"
@@ -1141,6 +1266,38 @@ class JobScheduler:
             job_id,
             JobStatus.FAILED,
             error_detail=detail,
+        )
+
+    async def _settle_cloud_budget_if_needed(
+        self, job: JobRecord, chunks: list[ChunkRecord]
+    ) -> None:
+        prov = self._providers.get(job.engine_family)
+        prov_cfg = self._cfg.providers.get(job.engine_family)
+        is_cloud = (getattr(prov, "egress_class", None) == "cloud") or (
+            prov_cfg is not None and prov_cfg.egress_class == "cloud"
+        )
+        if not is_cloud:
+            return
+        cost_pp = prov_cfg.cost_per_page_usd if prov_cfg else 0.0
+        submitted = [
+            c
+            for c in chunks
+            if c.status
+            in (
+                ChunkStatus.COMMITTED,
+                ChunkStatus.SUBMISSION_UNKNOWN,
+                ChunkStatus.NEEDS_DECISION,
+                ChunkStatus.RUNNING_REMOTE,
+            )
+            or bool(c.remote_task_id)
+        ]
+        committed_pages = sum(c.page_end - c.page_start + 1 for c in submitted)
+        await self._db(
+            self._store.settle_cloud_budget,
+            job.job_id,
+            committed_pages=committed_pages,
+            cost_per_page_usd=cost_pp,
+            release_all=(committed_pages == 0),
         )
 
     async def _cancel_remote_and_finalize_chunks(self, job: JobRecord) -> dict[str, Any]:
@@ -1192,6 +1349,8 @@ class JobScheduler:
             f"Canceled by caller (remote_confirmed={remote_confirmed}, "
             f"remote_failed={remote_failed})"
         )
+        final_chunks = await self._db(self._store.get_chunks, job.job_id)
+        await self._settle_cloud_budget_if_needed(job, final_chunks)
         authoritative = await self._db(
             self._store.commit_job_canceled,
             job.job_id,
