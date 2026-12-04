@@ -109,6 +109,12 @@ class OpenAiVlmProvider:
         self._cfg = config
         self._base_url = config.base_url.strip().rstrip("/")
         self._model = config.model.strip()
+        self._prompt = (
+            config.vlm_prompt.strip()
+            if config.vlm_prompt and config.vlm_prompt.strip()
+            else _DEFAULT_VLM_PROMPT
+        )
+        self._image_first = bool(config.vlm_image_first)
         fp_payload = json.dumps(
             {
                 "base_url": self._base_url,
@@ -116,7 +122,8 @@ class OpenAiVlmProvider:
                 "dpi": config.vlm_render_dpi,
                 "max_tokens": config.vlm_max_tokens,
                 "max_pixels": config.vlm_max_image_pixels,
-                "prompt": _DEFAULT_VLM_PROMPT,
+                "prompt": self._prompt,
+                "image_first": self._image_first,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -287,6 +294,9 @@ class OpenAiVlmProvider:
         png_bytes: bytes,
     ) -> dict[str, Any]:
         b64 = base64.b64encode(png_bytes).decode("ascii")
+        text_part = {"type": "text", "text": self._prompt}
+        image_part = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+        content_parts = [image_part, text_part] if self._image_first else [text_part, image_part]
         body = {
             "model": self._model,
             "temperature": 0.0,
@@ -294,10 +304,7 @@ class OpenAiVlmProvider:
             "messages": [
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": _DEFAULT_VLM_PROMPT},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                    ],
+                    "content": content_parts,
                 }
             ],
         }

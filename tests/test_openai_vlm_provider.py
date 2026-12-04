@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import httpx
@@ -48,6 +49,14 @@ def test_openai_vlm_config_validation() -> None:
             egress_class="local",
             base_url="http://user:pass@127.0.0.1:8001/v1",
             model="qwen-vl",
+        )
+    with pytest.raises(ValidationError, match="vlm_prompt"):
+        ProviderConfig(
+            kind="openai_vlm",
+            egress_class="local",
+            base_url="http://127.0.0.1:8000/v1",
+            model="zai-org/GLM-OCR",
+            vlm_prompt="   ",
         )
 
 
@@ -552,3 +561,131 @@ async def test_deferred_breaker_releases_half_open_probe_when_mark_remote_accept
         assert breaker.allow_request() is True
     finally:
         await sched.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_openai_vlm_custom_prompt_image_first_and_fingerprint_invalidation(
+    tmp_path: Path,
+) -> None:
+    pdf = tmp_path / "glm_page.pdf"
+    _make_pdf(pdf, 1)
+    cp_dir = tmp_path / "glm_cp"
+    captured_contents: list[list[dict[str, object]]] = []
+
+    def glm_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_contents.append(payload["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "GLM text"}}]},
+        )
+
+    cfg1 = ProviderConfig(
+        kind="openai_vlm",
+        egress_class="local",
+        base_url="http://127.0.0.1:8000/v1",
+        model="zai-org/GLM-OCR",
+        vlm_prompt="Text Recognition:",
+        vlm_image_first=True,
+    )
+    prov1 = OpenAiVlmProvider(
+        "glm_ocr", cfg1, checkpoint_dir=cp_dir, transport=httpx.MockTransport(glm_handler)
+    )
+    try:
+        sub1 = await prov1.submit_chunk(pdf)
+        for _ in range(100):
+            p1 = await prov1.poll_task(sub1.remote_task_id)
+            if p1.state != "running":
+                break
+            await asyncio.sleep(0.01)
+        assert p1.state == "completed"
+        assert len(captured_contents) == 1
+        assert captured_contents[0][0]["type"] == "image_url"
+        assert captured_contents[0][1] == {"type": "text", "text": "Text Recognition:"}
+    finally:
+        await prov1.aclose()
+
+    # Different prompt under SAME provider name and checkpoint_dir MUST miss checkpoint cache
+    cfg2 = ProviderConfig(
+        kind="openai_vlm",
+        egress_class="local",
+        base_url="http://127.0.0.1:8000/v1",
+        model="zai-org/GLM-OCR",
+        vlm_prompt="Table Recognition:",
+        vlm_image_first=True,
+    )
+    prov2 = OpenAiVlmProvider(
+        "glm_ocr", cfg2, checkpoint_dir=cp_dir, transport=httpx.MockTransport(glm_handler)
+    )
+    try:
+        sub2 = await prov2.submit_chunk(pdf)
+        for _ in range(100):
+            p2 = await prov2.poll_task(sub2.remote_task_id)
+            if p2.state != "running":
+                break
+            await asyncio.sleep(0.01)
+        assert p2.state == "completed"
+        assert len(captured_contents) == 2
+        assert captured_contents[1][1] == {"type": "text", "text": "Table Recognition:"}
+    finally:
+        await prov2.aclose()
+
+    # JobScheduler params_hash distinguishes changing vlm_prompt / vlm_image_first on shared DB
+    imports = tmp_path / "imports"
+    imports.mkdir(parents=True, exist_ok=True)
+    doc = imports / "shared.pdf"
+    _make_pdf(doc, 1)
+    shared_storage = StorageConfig(
+        db_path=tmp_path / "data" / "shared.db",
+        artifact_root=tmp_path / "art",
+        staging_root=tmp_path / "stg",
+    )
+
+    cfg_a = OrchestratorConfig(
+        security=SecurityConfig(allowed_import_roots=[imports]),
+        storage=shared_storage,
+        providers={"glm_ocr": cfg1},
+    )
+    sched_a = JobScheduler(
+        cfg_a,
+        providers={
+            "glm_ocr": OpenAiVlmProvider(
+                "glm_ocr", cfg1, transport=httpx.MockTransport(glm_handler)
+            )
+        },
+        use_process_pool=False,
+    )
+    await sched_a.startup()
+    try:
+        job_a = await sched_a.submit_job(
+            auth_scope="local", raw_file_path=str(doc), engine="glm_ocr"
+        )
+        await asyncio.gather(*list(sched_a._job_tasks.values()), return_exceptions=True)
+    finally:
+        await sched_a.shutdown()
+
+    cfg_b = OrchestratorConfig(
+        security=SecurityConfig(allowed_import_roots=[imports]),
+        storage=shared_storage,
+        providers={"glm_ocr": cfg2},
+    )
+    sched_b = JobScheduler(
+        cfg_b,
+        providers={
+            "glm_ocr": OpenAiVlmProvider(
+                "glm_ocr", cfg2, transport=httpx.MockTransport(glm_handler)
+            )
+        },
+        use_process_pool=False,
+    )
+    await sched_b.startup()
+    try:
+        job_b = await sched_b.submit_job(
+            auth_scope="local", raw_file_path=str(doc), engine="glm_ocr"
+        )
+        await asyncio.gather(*list(sched_b._job_tasks.values()), return_exceptions=True)
+        assert job_b["job_id"] != job_a["job_id"]
+    finally:
+        await sched_b.shutdown()

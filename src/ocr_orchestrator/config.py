@@ -170,6 +170,8 @@ class ProviderConfig(BaseModel):
     vlm_page_concurrency: int = Field(default=2, ge=1, le=8)
     vlm_max_image_pixels: int = Field(default=4_000_000, ge=100_000)
     max_vlm_response_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    vlm_prompt: str | None = None
+    vlm_image_first: bool = False
 
     @model_validator(mode="after")
     def _validate_provider_egress(self) -> ProviderConfig:
@@ -193,6 +195,10 @@ class ProviderConfig(BaseModel):
                 raise ValueError("Provider kind 'openai_vlm' requires non-empty base_url.")
             if not self.model or not self.model.strip():
                 raise ValueError("Provider kind 'openai_vlm' requires non-empty model.")
+            if self.vlm_prompt is not None and not self.vlm_prompt.strip():
+                raise ValueError(
+                    "Provider kind 'openai_vlm' forbids empty/whitespace-only vlm_prompt."
+                )
             parsed = urlparse(self.base_url.strip())
             if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
                 raise ValueError("Provider kind 'openai_vlm' requires valid http(s) base_url.")

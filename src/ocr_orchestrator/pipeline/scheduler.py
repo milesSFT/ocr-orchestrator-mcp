@@ -506,6 +506,10 @@ class JobScheduler:
             }
             if prov_cfg and prov_cfg.kind == "openai_vlm":
                 params["vlm_render_dpi"] = prov_cfg.vlm_render_dpi
+                if prov_cfg.vlm_prompt and prov_cfg.vlm_prompt.strip():
+                    params["vlm_prompt"] = prov_cfg.vlm_prompt.strip()
+                if prov_cfg.vlm_image_first:
+                    params["vlm_image_first"] = True
             params_hash = compute_params_hash(params)
             job, created = await self._db(
                 self._store.create_accepted_job,

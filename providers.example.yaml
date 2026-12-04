@@ -77,3 +77,16 @@ providers:
     vlm_page_concurrency: 2
     concurrency_slots: 1
     deadline_s: 600.0
+  glm_ocr_vllm:
+    kind: "openai_vlm"
+    enabled: false
+    egress_class: "local"
+    base_url: "http://127.0.0.1:8000/v1"
+    model: "zai-org/GLM-OCR"
+    vlm_prompt: "Text Recognition:"
+    vlm_image_first: true
+    vlm_render_dpi: 150
+    vlm_max_tokens: 4096
+    vlm_page_concurrency: 2
+    concurrency_slots: 1
+    deadline_s: 600.0
