@@ -1,6 +1,9 @@
-# ocr-orchestrator-mcp
-
-Lightweight, zero-weight-coupled async hybrid-routing & quality-gated OCR MCP control plane (Apache-2.0).
+<div align="center">
+  <img src="docs/assets/icon.png" alt="ocr-orchestrator-mcp icon" width="140" />
+  <h1>ocr-orchestrator-mcp</h1>
+  <p>Lightweight, zero-weight-coupled async hybrid-routing &amp; quality-gated OCR MCP control plane (Apache-2.0).</p>
+  <p><code>Apache-2.0</code> · <code>Python >=3.11</code> · <code>Stateless Streamable HTTP MCP</code></p>
+</div>
 
 ## Key Capabilities (Phase 1–3)
 
